@@ -8,6 +8,7 @@ import socketserver
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -93,6 +94,19 @@ class ProxyServerTests(unittest.TestCase):
             RecordingUpstream.request_headers["Authorization"], "Bearer upstream-secret"
         )
 
+    def test_catalog_defaults_and_temporary_script_override(self):
+        config = PROXY.ProxyHandler.config
+        config["model_names"] = []
+        catalog = json.loads((ROOT / "Resources" / "claude_aliases.json").read_text())
+        for expected in ([row["current"] for row in catalog], ["passed-by-app"]):
+            if expected == ["passed-by-app"]:
+                config["default_model_names"] = expected
+            connection = http.client.HTTPConnection("127.0.0.1", self.proxy.server_address[1])
+            connection.request("GET", "/v1/models")
+            payload = json.loads(connection.getresponse().read())
+            connection.close()
+            self.assertEqual([row["id"] for row in payload["data"]], expected)
+
     def test_models_endpoint_returns_configured_mapping_names(self):
         connection = http.client.HTTPConnection("127.0.0.1", self.proxy.server_address[1])
         connection.request("GET", "/v1/models")
@@ -106,6 +120,35 @@ class ProxyServerTests(unittest.TestCase):
         self.assertEqual(payload["last_id"], "claude-mapped-b")
         self.assertEqual(payload["data"][0]["context_window"], 1000000)
         self.assertEqual(payload["data"][1]["context_window"], 200000)
+
+    def test_ultra_effort_is_adapted_only_for_qwen_responses(self):
+        cases = [
+            ("qweneval.aliyuncs.com", "/v1/responses", "ultra", "xhigh"),
+            ("qweneval.aliyuncs.com", "/v1/responses", "high", "high"),
+            ("qweneval.aliyuncs.com", "/v1/messages", "ultra", "ultra"),
+            ("other.example", "/v1/responses", "ultra", "ultra"),
+        ]
+        for host, path, effort, expected in cases:
+            with self.subTest(host=host, path=path, effort=effort):
+                PROXY.ProxyHandler.config["target_url"] = f"https://{host}/v1"
+                upstream = http.client.HTTPConnection("127.0.0.1", self.upstream.server_address[1])
+                connection = http.client.HTTPConnection("127.0.0.1", self.proxy.server_address[1])
+                try:
+                    with patch.object(http.client, "HTTPSConnection", return_value=upstream) as connect:
+                        connection.request("POST", path, body=json.dumps({
+                            "model": "claude-mapped-a",
+                            "reasoning": {"effort": effort, "summary": "auto"},
+                        }))
+                        response = connection.getresponse()
+                        response.read()
+                    self.assertEqual(response.status, 200)
+                    connect.assert_called_once_with(host, timeout=120)
+                    self.assertEqual(RecordingUpstream.request_body["model"], "upstream-model-a")
+                    self.assertEqual(RecordingUpstream.request_body["reasoning"], {
+                        "effort": expected, "summary": "auto",
+                    })
+                finally:
+                    connection.close()
 
     def test_unknown_model_uses_fallback_mapping(self):
         connection = http.client.HTTPConnection("127.0.0.1", self.proxy.server_address[1])
@@ -121,6 +164,75 @@ class ProxyServerTests(unittest.TestCase):
 
         self.assertEqual(response.status, 200)
         self.assertEqual(RecordingUpstream.request_body["model"], "mapped-codex-model")
+
+    def test_qwen_history_omits_encrypted_assistant_blocks(self):
+        encrypted = {"type": "encrypted_content", "encrypted_content": "opaque"}
+        visible = {"type": "input_text", "text": "Previous result"}
+        assistant = {"type": "message", "role": "assistant", "content": [encrypted]}
+        agent_message = {"type": "agent_message", "content": [visible, encrypted]}
+        reasoning = {"type": "reasoning", "summary": [], "encrypted_content": "opaque"}
+        call = {"type": "function_call_output", "call_id": "call_1", "output": "ok"}
+        history = [assistant, agent_message, reasoning, call]
+        cases = [
+            ("qweneval.aliyuncs.com", "/v1/responses", [{**agent_message, "content": [visible]}, reasoning, call]),
+            ("qweneval.aliyuncs.com", "/v1/messages", history),
+            ("qweneval.aliyuncs.com", "/v1/responses/compact", history),
+            ("other.example", "/v1/responses", history),
+        ]
+        for host, path, expected in cases:
+            with self.subTest(host=host, path=path):
+                PROXY.ProxyHandler.config["target_url"] = f"https://{host}/v1"
+                upstream = http.client.HTTPConnection("127.0.0.1", self.upstream.server_address[1])
+                connection = http.client.HTTPConnection("127.0.0.1", self.proxy.server_address[1])
+                try:
+                    with patch.object(http.client, "HTTPSConnection", return_value=upstream):
+                        connection.request("POST", path, body=json.dumps({
+                            "model": "claude-mapped-a", "input": history,
+                        }))
+                        response = connection.getresponse()
+                        response.read()
+                    self.assertEqual(response.status, 200)
+                    self.assertEqual(RecordingUpstream.request_body["input"], expected)
+                finally:
+                    connection.close()
+
+    def test_qwen_stream_start_preserves_completion_and_surfaces_gateway_error(self):
+        error = {"code": "InvalidParameter", "message": "Invalid input", "request_id": "test-id"}
+        error_frame = b"id:1\nevent:error\n:HTTP_STATUS/400\ndata:" + json.dumps(error).encode() + b"\n\n"
+        normal_stream = (
+            b'event: response.created\ndata: {"type":"response.created"}\n\n'
+            b'event: response.completed\ndata: {"type":"response.completed"}\n\n'
+        )
+        cases = [
+            ("qweneval.aliyuncs.com", "/v1/responses", error_frame, 400, {"error": error}),
+            ("qweneval.aliyuncs.com", "/v1/responses", normal_stream, 200, normal_stream),
+            ("qweneval.aliyuncs.com", "/v1/messages", error_frame, 200, error_frame),
+            ("other.example", "/v1/responses", error_frame, 200, error_frame),
+        ]
+        for host, path, stream, status, expected in cases:
+            with self.subTest(host=host, path=path, status=status):
+                PROXY.ProxyHandler.config["target_url"] = f"https://{host}/v1"
+
+                def serve_stream(handler):
+                    handler.rfile.read(int(handler.headers["Content-Length"]))
+                    handler.send_response(200)
+                    handler.send_header("Content-Type", "text/event-stream")
+                    handler.end_headers()
+                    handler.wfile.write(stream)
+
+                upstream = http.client.HTTPConnection("127.0.0.1", self.upstream.server_address[1])
+                connection = http.client.HTTPConnection("127.0.0.1", self.proxy.server_address[1])
+                try:
+                    with patch.object(RecordingUpstream, "do_POST", serve_stream), patch.object(
+                        http.client, "HTTPSConnection", return_value=upstream
+                    ):
+                        connection.request("POST", path, body=b'{"model":"claude-mapped-a"}')
+                        response = connection.getresponse()
+                        body = response.read()
+                    self.assertEqual(response.status, status)
+                    self.assertEqual(json.loads(body) if status == 400 else body, expected)
+                finally:
+                    connection.close()
 
 
 class ProxyConfigurationTests(unittest.TestCase):

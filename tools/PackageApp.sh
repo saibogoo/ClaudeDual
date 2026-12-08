@@ -29,6 +29,7 @@ if [[ ! -f "$ICON" ]]; then
 fi
 
 cp "$ICON" "$RESOURCES/ClaudexDual.icns"
+cp "$ROOT/Resources/claude_aliases.json" "$RESOURCES/claude_aliases.json"
 cp "$ROOT/Resources/proxy_server.py" "$RESOURCES/proxy_server.py"
 
 BIN="$APP/Contents/MacOS/ClaudexDual"

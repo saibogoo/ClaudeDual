@@ -17,6 +17,8 @@ enum ManagedClient: String, Codable, CaseIterable, Identifiable {
         }
     }
 
+    var tint: Color { self == .claude ? AppTheme.accent : AppTheme.codex }
+
     var desktopTitle: String {
         switch self {
         case .claude: return "Claude Desktop"
@@ -68,7 +70,16 @@ struct CodexCatalogModel: Identifiable, Codable, Equatable {
     var id: UUID
     var displayName: String
     var requestModel: String
-    var reasoningLevel: String
+
+    static func clientEffortLine(in toml: String) -> String? {
+        for line in toml.split(whereSeparator: \.isNewline) {
+            let text = line.trimmingCharacters(in: .whitespaces)
+            if text.hasPrefix("[") { break }
+            if text.range(of: #"^model_reasoning_effort\s*=\s*("[a-z0-9_-]+"|'[a-z0-9_-]+')\s*(#.*)?$"#,
+                          options: .regularExpression) != nil { return text }
+        }
+        return nil
+    }
 }
 
 // Wire IDs Codex Desktop sends for its built-in menu entries. The picker shows
@@ -119,18 +130,24 @@ struct ConfigProfile: Identifiable, Codable, Equatable {
 
     static let defaultUpstreamModel = "provider-default-model"
     static let defaultCcSwitchUrl = "http://127.0.0.1:15721"
-    static let defaultInferenceModels = [
-        "claude-fable-5",
-        "claude-opus-5",
-        "claude-sonnet-5",
-        "claude-haiku-4-5-20251001"
-    ]
-    static let defaultRoleDisplayNames = [
-        "Sonnet": "claude-sonnet-5",
-        "Opus": "claude-opus-5",
-        "Fable": "claude-fable-5",
-        "Haiku": "claude-haiku-4-5-20251001"
-    ]
+    struct AliasEntry: Decodable {
+        let role: String
+        let current: String
+        let previous: [String]
+    }
+
+    static let aliasCatalog: [AliasEntry] = {
+        let url = Bundle.main.url(forResource: "claude_aliases", withExtension: "json")
+            ?? Bundle.main.bundleURL.appendingPathComponent("Resources/claude_aliases.json")
+        guard let data = try? Data(contentsOf: url),
+              let entries = try? JSONDecoder().decode([AliasEntry].self, from: data),
+              entries.count == ModelMapping.roles.count - 1,
+              Set(entries.map(\.role)) == Set(ModelMapping.roles.filter { $0 != "Subagent" }),
+              entries.allSatisfy({ !$0.current.isEmpty }) else { return [] }
+        return entries
+    }()
+    static let defaultRoleDisplayNames = Dictionary(uniqueKeysWithValues: aliasCatalog.map { ($0.role, $0.current) })
+    static let previousRoleAliases = Dictionary(uniqueKeysWithValues: aliasCatalog.map { ($0.role, $0.previous) })
 
     static func makeDefault() -> ConfigProfile {
         ConfigProfile(
@@ -212,6 +229,23 @@ struct ConfigProfile: Identifiable, Codable, Equatable {
     }
 
     var effectiveModelMappings: [ModelMapping] {
+        Self.updatingAliases(normalizedModelMappings, fillEmpty: false)
+    }
+
+    static func updatingAliases(_ rows: [ModelMapping], fillEmpty: Bool) -> [ModelMapping] {
+        let taken = Set(rows.map { $0.displayName.trimmingCharacters(in: .whitespacesAndNewlines) })
+        return rows.map { row in
+            let name = row.displayName.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard (fillEmpty && name.isEmpty) || Self.previousRoleAliases[row.role]?.contains(name) == true,
+                  let current = Self.defaultRoleDisplayNames[row.role],
+                  !taken.contains(current) else { return row }
+            var updated = row
+            updated.displayName = current
+            return updated
+        }
+    }
+
+    private var normalizedModelMappings: [ModelMapping] {
         let stored = modelMappings ?? []
         if !stored.isEmpty {
             let fixed = ModelMapping.roles.map { role in
@@ -274,6 +308,13 @@ struct ConfigProfile: Identifiable, Codable, Equatable {
     var effectiveModelMappingTargets: [String: String] {
         effectiveModelMappings.reduce(into: [String: String]()) { result, mapping in
             guard mapping.role != "Subagent", !mapping.displayName.isEmpty else { return }
+            // Route historical conversations without advertising duplicate models.
+            // Explicit mappings always win, regardless of row order.
+            if mapping.displayName == Self.defaultRoleDisplayNames[mapping.role] {
+                for alias in Self.previousRoleAliases[mapping.role] ?? [] where result[alias] == nil {
+                    result[alias] = mapping.requestModel
+                }
+            }
             result[mapping.displayName] = mapping.requestModel
         }
     }
@@ -340,16 +381,14 @@ struct ConfigProfile: Identifiable, Codable, Equatable {
         var entries = [CodexCatalogModel(
             id: UUID(),
             displayName: effectiveCodexDisplayName,
-            requestModel: effectiveCodexRequestModel,
-            reasoningLevel: ""
+            requestModel: effectiveCodexRequestModel
         )]
         for mapping in effectiveCodexExtraMappings where !knownCodexBuiltins.contains(where: { $0.id == mapping.localModel }) {
             guard !entries.contains(where: { $0.requestModel == mapping.requestModel }) else { continue }
             entries.append(CodexCatalogModel(
                 id: mapping.id,
                 displayName: mapping.localModel,
-                requestModel: mapping.requestModel,
-                reasoningLevel: ""
+                requestModel: mapping.requestModel
             ))
         }
         return entries
@@ -1063,7 +1102,7 @@ enum AppTheme {
     static let success = adaptive(light: rgb(18, 161, 80), dark: rgb(85, 201, 130))
     static let warning = adaptive(light: rgb(232, 137, 12), dark: rgb(242, 163, 60))
     static let accent = adaptive(light: rgb(138, 61, 15), dark: rgb(240, 174, 117))
-    static let accentSoft = adaptive(light: rgb(237, 231, 220), dark: rgb(64, 57, 48))
+    static let codex = adaptive(light: rgb(61, 74, 196), dark: rgb(159, 172, 255))
     static let info = accent
 
     private static func rgb(_ red: CGFloat, _ green: CGFloat, _ blue: CGFloat) -> NSColor {
@@ -1479,7 +1518,7 @@ class ClaudexDualManager: ObservableObject {
             // profile, avoiding unsolicited Keychain prompts at startup.
             normalized.apiKey = profile.effectiveApiKey
             normalized.modelName = profile.effectiveUpstreamModel
-            normalized.modelMappingNames = profile.modelMappingNames?.trimmingCharacters(in: .whitespacesAndNewlines)
+            normalized.modelMappingNames = profile.effectiveModelMappingNames.joined(separator: ", ")
             normalized.modelMappings = profile.effectiveModelMappings
             normalized.codexDisplayName = profile.effectiveCodexDisplayName
             normalized.codexRequestModel = profile.effectiveCodexRequestModel
@@ -1734,6 +1773,7 @@ class ClaudexDualManager: ObservableObject {
             "auth_scheme": profile.effectiveAuthScheme,
             "model_name": profile.effectiveFallbackModel,
             "model_names": profile.effectiveModelMappingNames,
+            "default_model_names": ConfigProfile.aliasCatalog.map(\.current),
             "model_mappings": profile.effectiveModelMappingTargets,
             "one_million_models": profile.effectiveOneMillionModels
         ]
@@ -1997,6 +2037,8 @@ class ClaudexDualManager: ObservableObject {
         }
         // Fallback: look in Resources/ relative to executable (for development)
         let executableDir = (CommandLine.arguments[0] as NSString).deletingLastPathComponent
+        let localPath = Bundle.main.bundleURL.appendingPathComponent("Resources/proxy_server.py")
+        if let script = try? String(contentsOf: localPath, encoding: .utf8) { return script }
         let devPath = (executableDir as NSString).appendingPathComponent("../Resources/proxy_server.py")
         return try? String(contentsOfFile: devPath, encoding: .utf8)
     }
@@ -2163,17 +2205,6 @@ class ClaudexDualManager: ObservableObject {
             entry["upgrade"] = NSNull()
             entry["additional_speed_tiers"] = []
             entry["service_tiers"] = []
-            if !model.reasoningLevel.isEmpty {
-                entry["default_reasoning_level"] = model.reasoningLevel
-                var levels = entry["supported_reasoning_levels"] as? [[String: Any]] ?? []
-                if !levels.contains(where: { ($0["effort"] as? String) == model.reasoningLevel }) {
-                    levels.append([
-                        "effort": model.reasoningLevel,
-                        "description": "User-configured reasoning level"
-                    ])
-                }
-                entry["supported_reasoning_levels"] = levels
-            }
             return entry
         }
         do {
@@ -2229,13 +2260,6 @@ class ClaudexDualManager: ObservableObject {
             "base_url = \"\(tomlString(baseURL))\"",
             "wire_api = \"responses\""
         ]
-        if let reasoningLevel = profile.effectiveCodexModelCatalog.first(where: {
-            !$0.displayName.isEmpty && !$0.requestModel.isEmpty
-        })?.reasoningLevel,
-           !reasoningLevel.isEmpty {
-            lines.insert("model_reasoning_effort = \"\(tomlString(reasoningLevel))\"", at: 2)
-        }
-
         // Codex receives a direct-mode key from the launch environment.  Do
         // not generate a `security find-generic-password` command: it would
         // make the isolated Codex process request Keychain access repeatedly.
@@ -2246,8 +2270,13 @@ class ClaudexDualManager: ObservableObject {
             ])
         }
 
-        let content = lines.joined(separator: "\n") + "\n"
         let path = "\(codexHomeDir)/config.toml"
+        // Keep the isolated client's own choice across config regeneration.
+        if let existing = try? String(contentsOfFile: path, encoding: .utf8),
+           let effort = CodexCatalogModel.clientEffortLine(in: existing) {
+            lines.insert(effort, at: 2)
+        }
+        let content = lines.joined(separator: "\n") + "\n"
         do {
             try content.write(toFile: path, atomically: true, encoding: .utf8)
             isCodexConfigured = true
@@ -2918,7 +2947,7 @@ struct ContentView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             .background(AppTheme.canvas)
         }
-        .tint(AppTheme.accent)
+        .tint(manager.selectedClient.tint)
         // SwiftUI hands launch focus to the first focusable control, which
         // painted a blue ring over whatever happened to come first (a sidebar
         // tab, then the appearance menu). Buttons and menus here show their
@@ -2977,6 +3006,43 @@ struct ContentView: View {
     }
 }
 
+private struct ClientLogo: View {
+    let client: ManagedClient
+    let size: CGFloat
+    @Environment(\.colorScheme) private var scheme
+    @State private var image: NSImage?
+
+    var body: some View {
+        Group {
+            if let image {
+                Image(nsImage: image).resizable().scaledToFit()
+            } else {
+                Image(systemName: client.icon)
+                    .font(.system(size: size * 0.43, weight: .semibold))
+                    .foregroundColor(client.tint)
+                    .frame(width: size * 0.8, height: size * 0.8)
+                    .background(client.tint.opacity(0.12), in: RoundedRectangle(cornerRadius: size * 0.2))
+            }
+        }
+        .frame(width: size, height: size)
+        .accessibilityHidden(true)
+        .task(id: scheme) { image = installedIcon() }
+    }
+
+    private func installedIcon() -> NSImage? {
+        // The combined ChatGPT app ships a separate Codex icon for each appearance.
+        if client == .codex {
+            let variant = scheme == .dark ? "dark-color" : "light"
+            if let logo = NSImage(contentsOfFile: "/Applications/ChatGPT.app/Contents/Resources/icon-codex-\(variant).png") {
+                return logo
+            }
+        }
+        let path = "/Applications/\(client.title).app"
+        guard FileManager.default.fileExists(atPath: path) else { return nil }
+        return NSWorkspace.shared.icon(forFile: path)
+    }
+}
+
 struct AppSidebar: View {
     @Binding var selectedTab: AppTab
     @Binding var appearancePreference: String
@@ -3002,23 +3068,32 @@ struct AppSidebar: View {
             .padding(.top, 20)
             .padding(.bottom, 12)
 
-            Text("工作台")
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundColor(.secondary)
-                .textCase(.uppercase)
-                .padding(.horizontal, 20)
-                .padding(.bottom, 8)
+            VStack(spacing: 7) {
+                ForEach(ManagedClient.allCases) { client in
+                    clientButton(client)
+                }
+            }
+            .padding(.horizontal, 12)
+            .padding(.top, 8)
+
+            Divider().padding(.horizontal, 16).padding(.vertical, 18)
 
             VStack(spacing: 5) {
-                ForEach(AppTab.allCases, id: \.rawValue) { tab in
-                    SidebarItem(tab: tab, isSelected: selectedTab == tab) {
+                ForEach([AppTab.status, .configuration, .logs], id: \.rawValue) { tab in
+                    SidebarItem(tab: tab, isSelected: selectedTab == tab, tint: manager.selectedClient.tint) {
                         selectedTab = tab
                     }
                 }
             }
             .padding(.horizontal, 10)
 
-            Spacer()
+            Spacer(minLength: 12)
+
+            SidebarItem(tab: .about, isSelected: selectedTab == .about, tint: manager.selectedClient.tint) {
+                selectedTab = .about
+            }
+            .padding(.horizontal, 10)
+            .padding(.bottom, 6)
 
             Menu {
                 ForEach(AppAppearance.allCases) { appearance in
@@ -3047,30 +3122,54 @@ struct AppSidebar: View {
             }
             .menuStyle(.borderlessButton)
             .padding(.horizontal, 12)
-            .padding(.bottom, 4)
-
-            HStack(spacing: 9) {
-                Circle()
-                    .fill(manager.selectedIsInstanceRunning ? AppTheme.success : Color.secondary.opacity(0.45))
-                    .frame(width: 8, height: 8)
-
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(manager.selectedIsInstanceRunning ? "\(manager.selectedClient.title) 实例运行中" : "\(manager.selectedClient.title) 实例未运行")
-                        .font(.system(size: 11, weight: .semibold))
-                    Text(manager.activeProfile?.name ?? "尚未选择配置")
-                        .font(.system(size: 10))
-                        .foregroundColor(.secondary)
-                        .lineLimit(1)
-                }
-                Spacer(minLength: 0)
-            }
-            .padding(12)
-            .background(AppTheme.surface.opacity(0.56), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: 9).stroke(AppTheme.borderSoft, lineWidth: 1))
-            .padding(12)
+            .padding(.bottom, 16)
         }
         .frame(width: 216)
         .background(AppTheme.sidebar.opacity(0.88))
+    }
+
+    private func clientButton(_ client: ManagedClient) -> some View {
+        let selected = manager.selectedClient == client
+        let claude = client == .claude
+        let running = claude ? manager.isInstanceRunning : manager.isCodexInstanceRunning
+        let starting = claude ? manager.isInstanceStarting : manager.isCodexInstanceStarting
+        let stopping = claude ? manager.isInstanceStopping : manager.isCodexInstanceStopping
+        let installed = claude ? manager.isClaudeInstalled : manager.isCodexInstalled
+        let status = starting ? "启动中" : stopping ? "停止中" : running ? "运行中" : installed ? "未运行" : "未安装"
+        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        return Button {
+            manager.selectedClient = client
+            if selectedTab == .about { selectedTab = .status }
+        } label: {
+            HStack(spacing: 10) {
+                ClientLogo(client: client, size: 44)
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(client.title)
+                        .font(.system(size: 15, weight: .bold, design: .rounded))
+                        .foregroundColor(selected ? client.tint : AppTheme.ink)
+                    HStack(spacing: 5) {
+                        Circle()
+                            .fill(starting || stopping ? AppTheme.warning : running ? AppTheme.success : AppTheme.muted)
+                            .frame(width: 6, height: 6)
+                        Text(status).font(.system(size: 11)).foregroundColor(AppTheme.inkSecondary)
+                    }
+                }
+                Spacer(minLength: 0)
+                if selected {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 16)).foregroundColor(client.tint)
+                }
+            }
+            .padding(.horizontal, 12)
+            .frame(height: 62)
+            .background(selected ? client.tint.opacity(0.13) : AppTheme.surface.opacity(0.65), in: shape)
+            .overlay(shape.stroke(selected ? client.tint.opacity(0.8) : AppTheme.border, lineWidth: selected ? 1.5 : 1))
+            .contentShape(shape)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("\(client.desktopTitle)，\(status)")
+        .accessibilityAddTraits(selected ? .isSelected : [])
+        .help("切换到 \(client.desktopTitle)")
     }
 
     private var currentAppearance: AppAppearance {
@@ -3081,6 +3180,7 @@ struct AppSidebar: View {
 struct SidebarItem: View {
     let tab: AppTab
     let isSelected: Bool
+    let tint: Color
     let action: () -> Void
 
     var body: some View {
@@ -3093,12 +3193,12 @@ struct SidebarItem: View {
                     .font(.system(size: 13, weight: .semibold))
                 Spacer()
             }
-            .foregroundColor(isSelected ? AppTheme.accent : AppTheme.ink)
+            .foregroundColor(isSelected ? tint : AppTheme.ink)
             .padding(.horizontal, 12)
             .frame(maxWidth: .infinity, minHeight: 36, maxHeight: 36, alignment: .leading)
             .background(
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(isSelected ? AppTheme.accentSoft : Color.clear)
+                    .fill(isSelected ? tint.opacity(0.11) : Color.clear)
             )
             .contentShape(Rectangle())
         }
@@ -3107,17 +3207,21 @@ struct SidebarItem: View {
 }
 
 struct PageHeader<Trailing: View>: View {
+    var client: ManagedClient? = nil
     let eyebrow: String
     let title: String
     let subtitle: String
     @ViewBuilder let trailing: Trailing
 
     var body: some View {
-        HStack(alignment: .center, spacing: 20) {
+        HStack(alignment: .center, spacing: 12) {
+            if let client {
+                ClientLogo(client: client, size: 64).id(client)
+            }
             VStack(alignment: .leading, spacing: 4) {
                 Text(eyebrow)
                     .font(.system(size: 11, weight: .semibold))
-                    .foregroundColor(AppTheme.accent)
+                    .foregroundColor(client?.tint ?? AppTheme.accent)
                 Text(title)
                     .font(.system(size: 22, weight: .bold))
                 Text(subtitle)
@@ -3139,20 +3243,12 @@ struct StatusTab: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 PageHeader(
-                    eyebrow: "工作台",
-                    title: "运行概览",
-                    subtitle: "查看 \(manager.selectedClient.desktopTitle)、隔离实例与代理服务的实时状态"
+                    client: manager.selectedClient,
+                    eyebrow: "运行概览",
+                    title: manager.selectedClient.desktopTitle,
+                    subtitle: "管理隔离实例、运行环境与代理服务"
                 ) {
                     HStack(spacing: 8) {
-                        Picker("客户端", selection: $manager.selectedClient) {
-                            ForEach(ManagedClient.allCases) { client in
-                                Label(client.title, systemImage: client.icon).tag(client)
-                            }
-                        }
-                        .pickerStyle(.segmented)
-                        .labelsHidden()
-                        .frame(width: 190)
-
                         Button(action: manager.openDataDir) {
                             Label("数据目录", systemImage: "folder")
                         }
@@ -3291,7 +3387,7 @@ struct ActiveProfileCard: View {
                 HStack(spacing: 9) {
                     Image(systemName: "checkmark.shield.fill")
                         .font(.system(size: 15, weight: .semibold))
-                        .foregroundColor(AppTheme.accent)
+                        .foregroundColor(manager.selectedClient.tint)
                     Text("当前配置")
                         .font(.system(size: 15, weight: .bold))
                     Text(instanceStatusText)
@@ -3318,14 +3414,14 @@ struct ActiveProfileCard: View {
             primaryAction
         }
         .padding(20)
-        .appCard(borderColor: AppTheme.accent.opacity(0.18))
+        .appCard(borderColor: manager.selectedClient.tint.opacity(0.18))
     }
 
     @ViewBuilder
     private var primaryAction: some View {
         if manager.selectedIsInstanceRunning || manager.selectedIsInstanceStopping {
             CompactActionButton(
-                title: manager.selectedIsInstanceStopping ? "停止中" : "停止",
+                title: manager.selectedIsInstanceStopping ? "停止中" : "停止 \(manager.selectedClient.title)",
                 icon: manager.selectedIsInstanceStopping ? "hourglass" : "stop.fill",
                 color: AppTheme.danger,
                 isDestructive: true,
@@ -3336,9 +3432,9 @@ struct ActiveProfileCard: View {
             }
         } else {
             CompactActionButton(
-                title: manager.selectedIsInstanceStarting ? "启动中" : "启动",
+                title: manager.selectedIsInstanceStarting ? "启动中" : "启动 \(manager.selectedClient.title)",
                 icon: manager.selectedIsInstanceStarting ? "hourglass" : "play.fill",
-                color: AppTheme.ink,
+                color: manager.selectedClient.tint,
                 isLoading: manager.selectedIsInstanceStarting,
                 disabled: manager.selectedIsInstanceStarting || manager.selectedIsInstanceStopping || !manager.selectedIsInstalled || !manager.selectedIsEnvironmentReady
             ) {
@@ -3389,7 +3485,7 @@ struct CompactActionButton: View {
                     .font(.system(size: 14, weight: .bold))
             }
             .foregroundColor(isDestructive ? color : AppTheme.surface)
-            .frame(width: 122, height: 46)
+            .frame(width: 150, height: 46)
             .background(
                 isDestructive ? color.opacity(disabled ? 0.04 : 0.08) : color.opacity(disabled ? 0.38 : 1),
                 in: RoundedRectangle(cornerRadius: 8, style: .continuous)
@@ -3561,9 +3657,10 @@ struct ConfigurationTab: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
             PageHeader(
-                eyebrow: "配置管理",
-                title: "推理配置",
-                subtitle: "管理模型网关、认证方式与代理连接"
+                client: manager.selectedClient,
+                eyebrow: "共享配置",
+                title: "\(manager.selectedClient.title) 推理配置",
+                subtitle: "两个客户端共用配置列表和认证信息，模型映射分别设置"
             ) {
                 Button(action: {
                     isNewProfile = true
@@ -3600,6 +3697,7 @@ struct ConfigurationTab: View {
                     LazyVStack(spacing: 6) {
                         ForEach(manager.sharedProfiles) { profile in
                             ProfileRow(
+                                client: manager.selectedClient,
                                 profile: profile,
                                 isActive: manager.sharedActiveProfileId == profile.id,
                                 isSelected: !isNewProfile && effectiveProfileId == profile.id
@@ -3725,6 +3823,7 @@ struct ConfigurationTab: View {
 // MARK: - Profile Row
 
 struct ProfileRow: View {
+    let client: ManagedClient
     let profile: ConfigProfile
     let isActive: Bool
     let isSelected: Bool
@@ -3732,9 +3831,9 @@ struct ProfileRow: View {
     var body: some View {
         ZStack {
             RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(isSelected ? AppTheme.accent.opacity(0.11) : Color.clear)
+                .fill(isSelected ? client.tint.opacity(0.11) : Color.clear)
             RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .stroke(isSelected ? AppTheme.accent.opacity(0.28) : Color.clear, lineWidth: 1)
+                .stroke(isSelected ? client.tint.opacity(0.28) : Color.clear, lineWidth: 1)
 
             HStack(spacing: 10) {
                 ZStack {
@@ -3749,7 +3848,7 @@ struct ProfileRow: View {
                 VStack(alignment: .leading, spacing: 3) {
                     Text(profile.name)
                         .font(.system(size: 12, weight: .semibold))
-                    Text(profile.isCcSwitchMode ? "CC Switch" : (profile.isDirectMode ? "直连" : profile.effectiveUpstreamModel))
+                    Text(profile.isCcSwitchMode ? "CC Switch" : (profile.isDirectMode ? "直连" : (client == .claude ? profile.effectiveUpstreamModel : profile.effectiveCodexClientModel)))
                         .font(.system(size: 10))
                         .foregroundColor(.secondary)
                         .lineLimit(1)
@@ -3760,7 +3859,7 @@ struct ProfileRow: View {
                 if isSelected {
                     Image(systemName: "chevron.right")
                         .font(.system(size: 9, weight: .bold))
-                        .foregroundColor(AppTheme.accent)
+                        .foregroundColor(client.tint)
                 }
             }
             .padding(.vertical, 9)
@@ -3772,7 +3871,6 @@ struct ProfileRow: View {
 // MARK: - Profile Editor
 
 struct ProfileEditor: View {
-    private let codexReasoningLevels = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]
 
     @ObservedObject var manager: ClaudexDualManager
     let profile: ConfigProfile?
@@ -3790,7 +3888,7 @@ struct ProfileEditor: View {
     @State private var codexCatalogModels: [CodexCatalogModel] = []
     @State private var codexDisplayName: String = ""
     @State private var codexRequestModel: String = ""
-    @State private var selectedMappingClient: ManagedClient = .claude
+    private var selectedMappingClient: ManagedClient { manager.selectedClient }
     @State private var fetchedModelNames: [String] = []
     @State private var modelFetchMessage: String = ""
     @State private var isFetchingModels = false
@@ -4014,12 +4112,16 @@ struct ProfileEditor: View {
                 Spacer(minLength: 0)
             }
 
-            HStack(spacing: 8) {
-                mappingClientButton(.claude, subtitle: "角色别名 · Messages API", icon: "sparkle")
-                mappingClientButton(.codex, subtitle: "模型 ID · Responses API", icon: "terminal")
-            }
-
             if selectedMappingClient == .claude {
+                HStack {
+                    let updated = ConfigProfile.updatingAliases(modelMappings, fillEmpty: true)
+                    Button("更新为官方最新别名") { modelMappings = updated }
+                        .disabled(updated == modelMappings)
+                        .help("使用当前应用内置的别名，保存配置后生效")
+                    Text("仅更新旧版或空白名称，保留自定义名称、上游模型和 1M 设置")
+                        .font(.caption)
+                        .foregroundColor(AppTheme.muted)
+                }
                 claudeModelMappingGrid
             } else {
                 codexModelCatalogEditor
@@ -4031,49 +4133,7 @@ struct ProfileEditor: View {
         .overlay(RoundedRectangle(cornerRadius: 10).stroke(mappingClientColor.opacity(0.35), lineWidth: 1.5))
     }
 
-    private var mappingClientColor: Color {
-        selectedMappingClient == .claude ? Color(red: 0.78, green: 0.34, blue: 0.20) : Color(red: 0.08, green: 0.53, blue: 0.45)
-    }
-
-    private func mappingClientButton(_ client: ManagedClient, subtitle: String, icon: String) -> some View {
-        let selected = selectedMappingClient == client
-        let color = client == .claude
-            ? Color(red: 0.78, green: 0.34, blue: 0.20)
-            : Color(red: 0.08, green: 0.53, blue: 0.45)
-        return Button {
-            selectedMappingClient = client
-        } label: {
-            HStack(spacing: 9) {
-                Image(systemName: icon)
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundColor(color)
-                    .frame(width: 30, height: 30)
-                    .background(color.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(client == .claude ? "Claude Desktop" : "Codex Desktop")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundColor(AppTheme.ink)
-                    Text(subtitle)
-                        .font(.system(size: 10))
-                        .foregroundColor(AppTheme.muted)
-                }
-                Spacer(minLength: 0)
-                if selected {
-                    Image(systemName: "checkmark.circle.fill")
-                        .font(.system(size: 14))
-                        .foregroundColor(color)
-                }
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 8)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(selected ? color.opacity(0.08) : AppTheme.surfaceSoft, in: RoundedRectangle(cornerRadius: 9))
-            .overlay(RoundedRectangle(cornerRadius: 9).stroke(selected ? color.opacity(0.55) : AppTheme.border, lineWidth: selected ? 1.5 : 1))
-            .contentShape(RoundedRectangle(cornerRadius: 9))
-        }
-        .buttonStyle(.plain)
-        .accessibilityAddTraits(selected ? .isSelected : [])
-    }
+    private var mappingClientColor: Color { selectedMappingClient.tint }
 
     // Plain HStack rows rather than a Grid: Grid sizes every column to its
     // content, which left the request-model field narrow with dead space at
@@ -4174,8 +4234,6 @@ struct ProfileEditor: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                     mappingHeader("实际请求模型")
                         .frame(maxWidth: .infinity, alignment: .leading)
-                    mappingHeader("思考等级")
-                        .frame(width: 132, alignment: .leading)
                     Color.clear.frame(width: 24)
                 }
 
@@ -4195,15 +4253,6 @@ struct ProfileEditor: View {
                             fetchedModelMenu($model.requestModel)
                         }
                         .frame(minWidth: 116, maxWidth: .infinity)
-
-                        Picker("思考等级", selection: $model.reasoningLevel) {
-                            Text("未设置").tag("")
-                            ForEach(codexReasoningLevels, id: \.self) { level in
-                                Text(level).tag(level)
-                            }
-                        }
-                        .labelsHidden()
-                        .frame(width: 132)
 
                         Button(action: { removeCodexCatalogModel(id: model.id) }) {
                             Image(systemName: "trash")
@@ -4298,8 +4347,7 @@ struct ProfileEditor: View {
         codexCatalogModels.append(CodexCatalogModel(
             id: UUID(),
             displayName: "",
-            requestModel: "",
-            reasoningLevel: ""
+            requestModel: ""
         ))
     }
 
@@ -4629,7 +4677,6 @@ struct ProfileEditor: View {
             codexRequestModel = p.effectiveCodexRequestModel
             codexExtraMappings = p.effectiveCodexExtraMappings
             codexCatalogModels = p.effectiveCodexModelCatalog
-            selectedMappingClient = .claude
             fetchedModelNames = []
             modelFetchMessage = ""
             allowedHosts = p.allowedHosts
@@ -4652,10 +4699,8 @@ struct ProfileEditor: View {
             codexCatalogModels = [CodexCatalogModel(
                 id: UUID(),
                 displayName: "",
-                requestModel: "",
-                reasoningLevel: ""
+                requestModel: ""
             )]
-            selectedMappingClient = .claude
             fetchedModelNames = []
             modelFetchMessage = ""
             allowedHosts = "*"
@@ -4744,7 +4789,6 @@ struct ProfileEditor: View {
             var normalized = model
             normalized.displayName = displayName
             normalized.requestModel = requestModel
-            if !codexReasoningLevels.contains(normalized.reasoningLevel) { normalized.reasoningLevel = "" }
             return normalized
         }
         let primaryCodexModel = normalizedCodexCatalog.first(where: {
@@ -5104,8 +5148,9 @@ struct LogsTab: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
             PageHeader(
-                eyebrow: "运行记录",
-                title: "运行日志",
+                client: manager.selectedClient,
+                eyebrow: manager.selectedClient.desktopTitle,
+                title: "\(manager.selectedClient.title) 运行日志",
                 subtitle: "追踪实例启动、配置写入与代理服务事件"
             ) {
                 HStack(spacing: 9) {
@@ -5128,10 +5173,10 @@ struct LogsTab: View {
                 VStack(spacing: 12) {
                     ZStack {
                         Circle()
-                            .fill(AppTheme.accent.opacity(0.08))
+                            .fill(manager.selectedClient.tint.opacity(0.08))
                         Image(systemName: "text.page.badge.magnifyingglass")
                             .font(.system(size: 25, weight: .medium))
-                            .foregroundColor(AppTheme.accent.opacity(0.72))
+                            .foregroundColor(manager.selectedClient.tint.opacity(0.72))
                     }
                     .frame(width: 62, height: 62)
 
@@ -5147,7 +5192,7 @@ struct LogsTab: View {
                 ScrollView {
                     LazyVStack(spacing: 7) {
                         ForEach(Array(manager.selectedLogs.enumerated()), id: \.element.id) { index, entry in
-                            LogRow(entry: entry, index: index)
+                            LogRow(entry: entry, index: index, tint: manager.selectedClient.tint)
                         }
                     }
                     .padding(10)
@@ -5163,6 +5208,7 @@ struct LogsTab: View {
 struct LogRow: View {
     let entry: LogEntry
     let index: Int
+    let tint: Color
 
     var body: some View {
         HStack(alignment: .top, spacing: 12) {
@@ -5188,6 +5234,6 @@ struct LogRow: View {
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
-        .background(index.isMultiple(of: 2) ? AppTheme.accent.opacity(0.035) : Color.clear, in: RoundedRectangle(cornerRadius: 10))
+        .background(index.isMultiple(of: 2) ? tint.opacity(0.035) : Color.clear, in: RoundedRectangle(cornerRadius: 10))
     }
 }

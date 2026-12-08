@@ -73,9 +73,11 @@ open -n -a /Applications/Claude.app --args --user-data-dir="$HOME/Library/Applic
 - `inferenceGatewayBaseUrl`
 - `inferenceGatewayApiKey`
 - `inferenceGatewayAuthScheme`
-- `inferenceModels`：Claude 可见的模型别名列表，例如 `claude-sonnet-4-6`、`claude-opus-4-7`
+- `inferenceModels`：Claude 可见的模型别名列表，例如 `claude-sonnet-5-5`、`claude-opus-5-5`
 
 `inferenceModels` 写入的是 Claude 前端可见的别名模型，用来跳过 gateway `/v1/models` 自动发现；真实上游模型仍由本地代理或 CC-Switch 选择。
+
+别名统一维护在 `Resources/claude_aliases.json`。升级时将原 `current` 加入 `previous`，再填写新 ID。运行 `bash tests/test_aliases.sh` 验证迁移与路由。
 
 ### 代理模式
 

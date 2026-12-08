@@ -15,12 +15,12 @@ Config file format (JSON):
         "api_key": "sk-...",
         "auth_scheme": "bearer",
         "model_name": "upstream-model-name",
-        "model_names": ["claude-sonnet-5", "claude-opus-5"],
+        "model_names": ["sonnet-alias", "opus-alias"],
         "model_mappings": {
-            "claude-sonnet-5": "provider-sonnet-model",
-            "claude-opus-5": "provider-opus-model"
+            "sonnet-alias": "provider-sonnet-model",
+            "opus-alias": "provider-opus-model"
         },
-        "one_million_models": ["claude-sonnet-5"]
+        "one_million_models": ["sonnet-alias"]
     }
 """
 
@@ -31,6 +31,7 @@ import urllib.parse
 import socketserver
 import http.server
 import os
+from typing import Optional
 
 
 def load_config(config_path: str) -> dict:
@@ -41,6 +42,33 @@ def load_config(config_path: str) -> dict:
     if api_key_env:
         config['api_key'] = os.environ.get(api_key_env, '')
     return config
+
+
+def adapt_qwen_responses_request(data: dict) -> None:
+    """Apply the gateway's reasoning and history compatibility rules."""
+    reasoning = data.get('reasoning')
+    if isinstance(reasoning, dict) and reasoning.get('effort') == 'ultra':
+        reasoning['effort'] = 'xhigh'
+
+    history = data.get('input')
+    if not isinstance(history, list):
+        return
+    compatible_history = []
+    for item in history:
+        # Codex can store assistant history as an agent_message or a role-based message.
+        if isinstance(item, dict) and (item.get('type') == 'agent_message' or item.get('role') == 'assistant'):
+            content = item.get('content')
+            if isinstance(content, list):
+                compatible_content = [
+                    block for block in content
+                    if not isinstance(block, dict) or block.get('type') != 'encrypted_content'
+                ]
+                if len(compatible_content) != len(content):
+                    if not compatible_content:
+                        continue
+                    item = {**item, 'content': compatible_content}
+        compatible_history.append(item)
+    data['input'] = compatible_history
 
 
 class ProxyHandler(http.server.BaseHTTPRequestHandler):
@@ -63,17 +91,20 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
 
     def _handle_models(self) -> None:
         """Return local model metadata for Claude Desktop gateway checks."""
-        default_models = [
-            "claude-fable-5",
-            "claude-opus-5",
-            "claude-sonnet-5",
-            "claude-haiku-4-5-20251001",
-        ]
-        configured_models = self.config.get("model_names")
-        models = [model for model in configured_models if isinstance(model, str) and model] \
-            if isinstance(configured_models, list) else default_models
+        configured = self.config.get("model_names")
+        models = [m for m in configured if isinstance(m, str) and m] if isinstance(configured, list) else []
         if not models:
-            models = default_models
+            # The app runs a temporary script copy, so it passes the bundled defaults.
+            models = self.config.get("default_model_names")
+            if not models:
+                try:
+                    path = os.path.join(os.path.dirname(__file__), "claude_aliases.json")
+                    with open(path, encoding="utf-8") as catalog:
+                        models = [entry["current"] for entry in json.load(catalog)]
+                except (OSError, ValueError, KeyError, TypeError):
+                    models = []
+            if not models:
+                models = [self.config["model_name"]]
         one_million_models = self.config.get("one_million_models", [])
         self._send_json(200, {
             "object": "list",
@@ -100,13 +131,46 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
         path = urllib.parse.urlparse(self.path).path.rstrip('/')
         return path == '/v1/models'
 
+    def _read_qwen_stream_start(self, response: http.client.HTTPResponse) -> Optional[bytes]:
+        """Convert a gateway error sent as the first SSE frame into an HTTP error."""
+        prefix = bytearray()
+        limit = 64 * 1024
+        while len(prefix) < limit:
+            line = response.readline(limit - len(prefix))
+            prefix.extend(line)
+            if not line or line in (b'\n', b'\r\n'):
+                break
+
+        lines = prefix.splitlines()
+        if not any(line.startswith(b'event:') and line[6:].strip() == b'error' for line in lines):
+            return bytes(prefix)
+        status = 502
+        for line in lines:
+            if line.startswith(b':HTTP_STATUS/'):
+                value = line[len(b':HTTP_STATUS/'):].strip()
+                if len(value) == 3 and value.isdigit() and 400 <= int(value) < 600:
+                    status = int(value)
+        try:
+            error = json.loads(b'\n'.join(line[5:].lstrip() for line in lines if line.startswith(b'data:')))
+        except ValueError:
+            return bytes(prefix)
+        if isinstance(error, dict) and 'type' not in error and isinstance(error.get('message'), str):
+            self._send_json(status, {'error': error})
+            return None
+        return bytes(prefix)
+
     def _forward(self, method: str) -> None:
         """Forward request to upstream API."""
         # Read request body
         content_length = int(self.headers.get('Content-Length', 0))
         body = self.rfile.read(content_length) if content_length else b''
 
-        # Map model name in request body
+        target = urllib.parse.urlparse(self.config['target_url'])
+        is_qwen_responses = (method == 'POST'
+                             and target.hostname == 'qweneval.aliyuncs.com'
+                             and urllib.parse.urlparse(self.path).path.rstrip('/') == '/v1/responses')
+
+        # Map the model name and adapt parameters for the selected upstream.
         if body:
             try:
                 data = json.loads(body)
@@ -117,12 +181,12 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
                         incoming_model,
                         self.config['model_name'],
                     )
+                    if is_qwen_responses:
+                        adapt_qwen_responses_request(data)
                     body = json.dumps(data).encode()
             except Exception:
                 pass
 
-        # Parse target URL
-        target = urllib.parse.urlparse(self.config['target_url'])
         host = target.netloc
         base_path = target.path.rstrip('/') or ''
 
@@ -167,6 +231,14 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
             conn.request(method, path, body=body, headers=headers)
             resp = conn.getresponse()
 
+            content_type = resp.getheader('Content-Type', '')
+            is_event_stream = 'text/event-stream' in content_type.lower()
+            prefix = b''
+            if is_qwen_responses and resp.status == 200 and is_event_stream:
+                prefix = self._read_qwen_stream_start(resp)
+                if prefix is None:
+                    return
+
             # Send response
             self.send_response(resp.status)
             for k, v in resp.getheaders():
@@ -176,8 +248,10 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
             self.end_headers()
 
             # Stream SSE line-by-line to avoid buffering token output.
-            content_type = resp.getheader('Content-Type', '')
-            if 'text/event-stream' in content_type.lower():
+            if is_event_stream:
+                if prefix:
+                    self.wfile.write(prefix)
+                    self.wfile.flush()
                 while True:
                     line = resp.readline()
                     if not line:
