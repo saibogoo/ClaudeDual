@@ -1,169 +1,77 @@
-# ClaudexDual - Third-Party Model Manager for Claude and Codex
+# ClaudexDual
 
-[English](README.md) · [简体中文](README_zh.md)
+[English](README.md) · [简体中文](README_zh.md) · [Download](https://github.com/saibogoo/ClaudeDual/releases/latest) · [Changelog](CHANGELOG.md)
 
-ClaudexDual (formerly ClaudeDual) is a macOS desktop app for managing third-party inference profiles, isolated instances, and local proxies for Claude Desktop and Codex. Both clients share a profile list with separate API endpoints and model mappings. Claude Developer Mode can be enabled with one click.
+Run **Claude Desktop and Codex** with third-party models on macOS. The sidebar shows both isolated instances at a glance. Select a client to switch its status view, model settings, and logs together.
 
-The product is now named **ClaudexDual**. The GitHub repository URL and internal `ClaudeDual` identifiers remain unchanged to preserve existing settings, credentials, and updates. When manually upgrading from ClaudeDual, install ClaudexDual.app and remove the old ClaudeDual.app after verifying the new app works; keep your user data.
+![Claude running and Codex stopped, using sample data](docs/screenshots/status.png)
 
-## 📸 Screenshots
+## Install and get started
 
-![Status](docs/screenshots/status.png)
+You need macOS 13 or later and a copy of Claude Desktop or Codex for each client you plan to use. The local proxy also requires Python 3.
 
-| Configuration | Logs |
-|:---:|:---:|
-| ![Configuration](docs/screenshots/configuration.png) | ![Logs](docs/screenshots/logs.png) |
+1. Open the [latest DMG](https://github.com/saibogoo/ClaudeDual/releases/latest) and drag ClaudexDual to Applications. If macOS blocks the first launch, see the [installation guide](docs/安装说明.md).
+2. Select a client in the sidebar. Open **Configuration → New Profile** (配置 → 新建配置), name the profile, and choose a mode under **Advanced Settings** (高级设置).
+3. For local proxy or direct connections, enter the provider URL and API key. The Claude URL is on the main form and the Codex URL is under Advanced Settings. For CC Switch, enter the gateway URL.
+4. Set the upstream models and click **Create and Activate** (创建并激活). For an existing profile, save your changes and make sure the profile is active.
+5. Open **Status** (状态). If prompted, click **Initialize** (一键初始化) to enable Claude Developer Mode or prepare the isolated Codex environment. Then click **Start Claude** or **Start Codex**.
 
-## 🚀 Features
+Both clients share the profile list and active profile. Each profile has one API key and connection mode, with separate endpoints and model settings for each client. If your providers require different keys, create or duplicate a profile and switch before launching the corresponding client.
 
-### 🔄 Isolated Instance Management
-- **Independent Running**: Launch completely isolated instances from main Claude Desktop via `--user-data-dir` parameter
-- **Codex Isolation**: Uses a separate `CODEX_HOME` and desktop data directory, preserving existing Codex settings
-- **Status Monitoring**: Real-time display of instance running status, PID and more
-- **One-Click Control**: Convenient start/stop control with graceful termination
+## Choose a connection mode
 
-### ⚙️ Multi-Configuration Management
-- **Configuration System**: Create, edit, copy, delete multiple model configurations
-- **Flexible Switching**: Quick switching between different model providers and settings
-- **Parameter Customization**: Configure separate Claude (Anthropic) and Codex (OpenAI) API base URLs, keys, authentication methods, model names, etc.
+| Mode | Request path | When to use it |
+| --- | --- | --- |
+| Local proxy | Client → built-in Python proxy → provider | Map model names or translate authentication headers. Default local ports are `3456` for Claude and `3460` for Codex. Change them in Advanced Settings. |
+| CC Switch | Client → [CC-Switch](https://github.com/farion1231/cc-switch) | Manage authentication and routing in an existing gateway. Check that it accepts the selected models. The default gateway is `http://127.0.0.1:15721`. |
+| Direct | Client → provider | The provider accepts the client protocol directly. Claude sends one upstream model ID and Codex uses the request IDs in its catalog. |
 
-### 🌐 Proxy Server
-- **Built-in Proxy**: Integrated Python HTTP proxy supporting request forwarding and model name mapping
-- **Authentication Conversion**: Supports multiple authentication methods: Bearer, x-api-key, anthropic-api-key
-- **Port Adaptation**: Automatically detects port conflicts, dynamically allocates available ports
+**Check protocol support first.** Claude requires Anthropic Messages (`/v1/messages`). Codex requires OpenAI Responses (`/v1/responses`). A Chat Completions-only endpoint is insufficient. The built-in proxy handles model mapping and authentication without converting between protocols.
 
-### 🔄 CC-Switch Mode
-- **Seamless Integration**: Direct integration with [CC-Switch](https://github.com/musistudio/ccswitch) local gateway service
-- **Independent Configuration**: Uses CC-Switch's built-in model mapping and authentication configuration
-- **Mode Switching**: Freely switch between CC-Switch mode and local proxy mode
+## Configure models
 
-### 💡 User Experience
-- **Intuitive Interface**: Modern SwiftUI interface with real-time status cards
-- **Developer Mode**: One-click enable Claude Desktop Developer Mode
-- **Log Tracking**: Detailed operation logs and status information
+### Claude aliases and routing
 
-## 🏗️ Core Principles
+With the local proxy, set a display alias and upstream model for each of Fable, Opus, Sonnet, and Haiku. Unmatched requests use the Subagent target. The **1M** checkbox declares support for a million-token context window. Actual availability depends on the client and provider.
 
-### Isolated Instance Launch
-```bash
-open -n -a /Applications/Claude.app --args --user-data-dir=~/Library/Application\ Support/ClaudeDual-3p
-```
+- The [bundled aliases](Resources/claude_aliases.json) currently cover Fable 5.2, Opus 5.5, Sonnet 5.5, and Haiku 5.5. Upgrades migrate previous defaults while preserving custom names, upstream models, and 1M settings. The local proxy also recognizes old aliases in existing conversations.
+- To fill blank names, click **Update aliases** (更新为官方最新别名) and save. This uses the alias list bundled with your installed app.
+- **Fetch Models** (获取模型列表) only loads choices. The Claude-only **Set All to First** (全部设为首个) replaces every upstream target with the first result and leaves display names intact.
 
-- Run Claude Desktop in an independent data directory, completely isolated from the main app
-- Avoids configuration conflicts, allows running multiple Claude instances simultaneously
+### Codex model catalog
 
-### Configuration Injection Mechanism
-The app generates and writes configuration files to the isolated instance's `configLibrary/` directory before launching:
+Click **Add Model** (添加模型) and enter a menu label and request model ID for each entry. For example, the menu can show `Example Pro` while requests use `example-pro`. Fetching models only populates choices. It never adds or changes menu entries automatically. Save and restart the isolated instance to load the catalog.
 
-**Inference Configuration** (`7595758f-...json`):
-```json
-{
-  "coworkEgressAllowedHosts": ["*"],
-  "inferenceProvider": "gateway",
-  "inferenceGatewayBaseUrl": "http://127.0.0.1:3456/",
-  "inferenceGatewayApiKey": "claude-dual-local-proxy",
-  "inferenceGatewayAuthScheme": "bearer",
-  "inferenceModels": [
-    "claude-fable-5-2",
-    "claude-opus-5-5",
-    "claude-sonnet-5-5",
-    "claude-haiku-5-5"
-  ]
-}
-```
+Choose reasoning effort in Codex. ClaudexDual preserves the saved selection when regenerating the isolated configuration.
 
-### Proxy Server Workflow
-1. **Request Reception**: Proxy server listens on specified port (default 3456)
-2. **Model Mapping**: Converts Claude frontend model names to upstream actual model names
-3. **Authentication Processing**: Adds appropriate authentication headers based on configuration
-4. **Request Forwarding**: Forwards processed requests to upstream API
-5. **Response Return**: Streams upstream response back to Claude
+| Codex model catalog | Claude runtime logs |
+| --- | --- |
+| ![Sample Codex configuration](docs/screenshots/configuration.png) | ![Sample Claude logs](docs/screenshots/logs.png) |
 
-### CC-Switch Integration
-When CC-Switch mode is enabled:
-- Bypass local proxy, directly point gateway address to CC-Switch service
-- No need to duplicate model mapping and authentication in ClaudexDual
-- Leverage CC-Switch's advanced routing and load balancing features
+## Isolation and credentials
 
-## 🔧 Installation & Usage
+- Claude uses `--user-data-dir` with `~/Library/Application Support/ClaudeDual-3p`. Gateway settings and visible models live in its `configLibrary/` directory. Use `coworkEgressAllowedHosts` to restrict outbound Cowork access.
+- Codex uses a separate `CODEX_HOME` and desktop data directory under `~/Library/Application Support/ClaudeDual/CodexInstances/default/`.
+- Keys are stored in macOS Keychain. Browsing profiles does not read the key. Leaving the field blank when editing keeps the saved key. **In direct mode, Claude’s isolated gateway file contains the actual key. Codex receives its key through a launch environment variable.** Redact sensitive information before sharing files or logs.
+- Requests go to the selected provider or gateway. Review its data handling policies before use.
 
-### System Requirements
-- macOS 13.0 or higher
-- Claude Desktop or Codex installed, depending on the client you use
-- Python 3 for the built-in proxy
+## Updates
 
-### Installation Steps
-1. Download the [latest released DMG](https://github.com/saibogoo/ClaudeDual/releases/latest)
-2. Drag to Applications folder
-3. First run requires allowing in privacy settings
+ClaudexDual checks GitHub Releases at startup. You can also check under **About → Online Update** (关于 → 在线升级). **Download and Install** verifies the file size and SHA-256 before replacing and relaunching the app. If the update fails, install the DMG manually from the release page.
 
-If macOS blocks the app with "unverified developer", run:
+When upgrading manually from ClaudeDual, verify that ClaudexDual works before removing the old ClaudeDual.app. Keep your user data. The repository URL and internal identifiers still use ClaudeDual.
+
+## Build from source
+
+Install Xcode Command Line Tools and run either command from the repository root. For everyday use, package the full app to include the icon, alias catalog, and proxy script.
 
 ```bash
-sudo xattr -r -d com.apple.quarantine /Applications/ClaudexDual.app
-```
-
-### Online Updates
-
-ClaudexDual checks GitHub Releases at startup. You can also check manually under **About → Online Update**. When a new version is available:
-
-1. Click **Download and Install**
-2. ClaudexDual verifies both the asset size and the SHA-256 digest provided by GitHub
-3. After verification it replaces the app in place and relaunches automatically — no dragging required
-
-If the automatic install cannot proceed (for example the install directory is not writable), ClaudexDual restores the previous version and opens the DMG so you can install manually.
-
-### Build from Source
-
-ClaudexDual is a single-file SwiftUI app — no Xcode project required.
-
-```bash
-# Compile a standalone executable
-swiftc -parse-as-library ClaudexDualApp.swift -o ClaudexDual
-
-# Or package a full .app bundle (icon + proxy script + Info.plist)
+# Package the full app
 tools/PackageApp.sh
+
+# Compile only the executable
+swiftc -parse-as-library -module-cache-path /private/tmp/claude-dual-swift-module-cache ClaudexDualApp.swift -o ClaudexDual
 ```
-
-Requires macOS 13.0+, Swift toolchain (Xcode Command Line Tools), and Python 3 for the built-in proxy.
-
-### Basic Usage Flow
-1. **Check Status**: Select Claude or Codex and confirm that client is installed; enable Developer Mode when using Claude
-2. **Create Configuration**: Add your third-party model provider settings in configuration page
-3. **Select Mode**:
-   - Local Proxy Mode: ClaudexDual manages all configurations
-   - CC-Switch Mode: Connect to existing CC-Switch service
-4. **Start Instance**: Click start button, wait for isolated instance to load
-5. **Start Using**: Experience third-party models in the new instance
-
-## 📋 Upstream API Requirements
-
-Claude requires Anthropic Messages compatibility (`/v1/messages`); Codex requires OpenAI Responses compatibility (`/v1/responses`). An OpenAI-compatible service that only supports Chat Completions is not sufficient. The local proxy handles mapping and authentication, not conversion between these protocols.
-
-## Model Mapping (v1.3.2)
-
-- Claude: configure display aliases and upstream models for Sonnet, Opus, Fable, and Haiku; use Subagent as the fallback target for unmatched models.
-- Declare one-million-token context support; actual context availability depends on the upstream service and client.
-- Codex: configure an independent local model ID and upstream request model. The client menu may still show `Custom`; mapping controls the actual request.
-- Fetch the provider model list and apply its first model to the selected client with one click.
-- Browsing profiles does not proactively read Keychain; leaving the key blank while editing preserves the saved credential.
-
-## ⚡ Advanced Features
-
-### Outbound Host Whitelist
-Customize `coworkEgressAllowedHosts` to control external domains accessible to Claude.
-
-### Custom Model Mapping
-Through the proxy server, map Claude frontend displayed model names to actual upstream model names.
-
-### CC-Switch Delegation
-Use CC-Switch as the upstream gateway when you want model routing, authentication, and load balancing to be managed outside ClaudexDual.
-
-## 🛡️ Security Notice
-
-- API keys are stored in macOS Keychain and used to authenticate requests to your configured upstream service
-- Isolated instances ensure third-party model configurations don't affect main app
-- The local proxy forwards request content to your configured upstream service; its data policies apply
 
 ## 📚 Documentation
 
@@ -172,8 +80,6 @@ Use CC-Switch as the upstream gateway when you want model routing, authenticatio
 - [安装说明](docs/安装说明.md) — Installation notes (Chinese)
 - [发布流程规范](docs/发布流程规范.md) — Release process and versioning rules (Chinese)
 
-> Codex uses the OpenAI Responses API (`/v1/responses`). An Anthropic-Messages-only upstream will return 404; use an OpenAI Responses-compatible endpoint or gateway for Codex.
-
 ## 🤝 Contributing
 
 Welcome to submit Issues and Pull Requests to improve ClaudexDual!
@@ -181,7 +87,3 @@ Welcome to submit Issues and Pull Requests to improve ClaudexDual!
 ## 📄 License
 
 [MIT License](LICENSE)
-
----
-
-*ClaudexDual lets you easily experience various third-party models in Claude and Codex and enjoy the fun of AI development!*
