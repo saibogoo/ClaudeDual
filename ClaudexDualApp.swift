@@ -681,7 +681,7 @@ final class AppUpdateManager: ObservableObject {
     }
 
     func downloadAvailableUpdate() async {
-        guard let release = availableRelease, !isDownloading else { return }
+        guard let release = availableRelease, !isDownloading, !isInstalling else { return }
         isDownloading = true
         errorMessage = nil
         downloadedInstallerURL = nil
@@ -875,11 +875,11 @@ final class AppUpdateManager: ObservableObject {
             let plan = try await Task.detached(priority: .userInitiated) {
                 try AppUpdateManager.prepareInstallation(installer: installer, currentBundle: bundleURL)
             }.value
-            statusMessage = "安装完成，正在重启…"
+            statusMessage = "更新已就绪，正在退出并重启…"
             try AppUpdateManager.launchReplacer(plan)
-            isInstalling = false
-            // 交给脚本接管：它会等本进程退出后替换并重新打开应用。
-            NSApplication.shared.terminate(nil)
+            // SwiftUI 更新弹窗可能阻止 AppKit 的退出请求。此时安装包已暂存，
+            // 替换脚本已启动，管理器没有待执行的退出回调，直接结束当前进程。
+            Darwin.exit(EXIT_SUCCESS)
         } catch {
             isInstalling = false
             let message = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
@@ -933,43 +933,56 @@ final class AppUpdateManager: ObservableObject {
 
         let destination = installDir.appendingPathComponent(sourceApp.lastPathComponent)
         let scriptURL = work.appendingPathComponent("install.sh")
-        let script = """
+        let script = replacementScript(destination: destination, stagedApp: stagedApp, work: work,
+                                       installer: installer, parentPID: ProcessInfo.processInfo.processIdentifier)
+        try script.write(to: scriptURL, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: scriptURL.path)
+        return InstallPlan(stagedApp: stagedApp, destination: destination, scriptURL: scriptURL, installer: installer)
+    }
+
+    fileprivate nonisolated static func replacementScript(destination: URL, stagedApp: URL, work: URL,
+                                                         installer: URL, parentPID: Int32) -> String {
+        """
         #!/bin/bash
-        # 由 ClaudexDual 在线升级生成：等待应用退出后替换并重启。
         set -u
         DEST=\(shellQuoted(destination.path))
         STAGED=\(shellQuoted(stagedApp.path))
-        BACKUP="$DEST.oldversion"
         WORK=\(shellQuoted(work.path))
         INSTALLER=\(shellQuoted(installer.path))
+        BACKUP="$DEST.oldversion.$$"
+        trap 'rm -rf "$WORK"' EXIT
 
-        for _ in $(seq 1 100); do
-          kill -0 \(ProcessInfo.processInfo.processIdentifier) 2>/dev/null || break
+        for ((i=0; i<100; i++)); do
+          kill -0 \(parentPID) 2>/dev/null || break
           sleep 0.2
         done
-        sleep 0.5
+        # 超时绝不能覆盖仍在运行的应用。
+        if kill -0 \(parentPID) 2>/dev/null; then
+          open "$INSTALLER"
+          exit 1
+        fi
 
-        rm -rf "$BACKUP"
+        if [ -e "$BACKUP" ] || [ -L "$BACKUP" ]; then
+          open "$INSTALLER"
+          exit 1
+        fi
         if [ -d "$DEST" ] && ! mv "$DEST" "$BACKUP"; then
           open "$INSTALLER"
           exit 1
         fi
-        if ditto "$STAGED" "$DEST"; then
+        if ditto "$STAGED" "$DEST" && open -n "$DEST"; then
           rm -rf "$BACKUP"
-          xattr -dr com.apple.quarantine "$DEST" 2>/dev/null
-          open "$DEST"
-        else
-          # 复制失败则回滚到旧版本，并退回手动安装。
-          rm -rf "$DEST"
-          [ -d "$BACKUP" ] && mv "$BACKUP" "$DEST"
-          [ -d "$DEST" ] && open "$DEST"
-          open "$INSTALLER"
+          exit 0
         fi
-        rm -rf "$WORK"
+
+        # 复制或启动请求失败，保留可用的旧版本。
+        rm -rf "$DEST"
+        if [ -d "$BACKUP" ] && mv "$BACKUP" "$DEST"; then
+          open -n "$DEST"
+        fi
+        open "$INSTALLER"
+        exit 1
         """
-        try script.write(to: scriptURL, atomically: true, encoding: .utf8)
-        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: scriptURL.path)
-        return InstallPlan(stagedApp: stagedApp, destination: destination, scriptURL: scriptURL, installer: installer)
     }
 
     /// 以脱离父进程的方式启动替换脚本，使其在本应用退出后继续执行。
@@ -5004,17 +5017,17 @@ struct UpdateStatusCard: View {
                     Button {
                         Task { await updateManager.downloadAvailableUpdate() }
                     } label: {
-                        if updateManager.isDownloading {
+                        if updateManager.isDownloading || updateManager.isInstalling {
                             HStack(spacing: 7) {
                                 ProgressView().controlSize(.small)
-                                Text("正在下载…")
+                                Text(updateManager.isInstalling ? "正在安装…" : "正在下载…")
                             }
                         } else {
                             Label("下载升级包", systemImage: "arrow.down.circle")
                         }
                     }
                     .buttonStyle(.borderedProminent)
-                    .disabled(updateManager.isDownloading)
+                    .disabled(updateManager.isDownloading || updateManager.isInstalling)
                 }
             }
 
