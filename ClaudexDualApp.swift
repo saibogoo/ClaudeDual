@@ -17,8 +17,6 @@ enum ManagedClient: String, Codable, CaseIterable, Identifiable {
         }
     }
 
-    var tint: Color { self == .claude ? AppTheme.accent : AppTheme.codex }
-
     var desktopTitle: String {
         switch self {
         case .claude: return "Claude Desktop"
@@ -1087,6 +1085,10 @@ enum AppTab: String, CaseIterable {
 }
 
 // MARK: - Visual System
+
+extension ManagedClient {
+    var tint: Color { self == .claude ? AppTheme.accent : AppTheme.codex }
+}
 
 enum AppTheme {
     static let canvas = adaptive(light: rgb(250, 249, 246), dark: rgb(29, 28, 26))
