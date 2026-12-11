@@ -71,6 +71,21 @@ def adapt_qwen_responses_request(data: dict) -> None:
     data['input'] = compatible_history
 
 
+def adapt_messages_reasoning_effort(data: dict) -> None:
+    """Translate an explicit Claude effort for gateways that use reasoning_effort."""
+    output_config = data.get('output_config')
+    if not isinstance(output_config, dict):
+        return
+    effort = output_config.get('effort')
+    if effort not in ('none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'):
+        return
+
+    data.setdefault('reasoning_effort', effort)
+    del output_config['effort']
+    if not output_config:
+        del data['output_config']
+
+
 class ProxyHandler(http.server.BaseHTTPRequestHandler):
     """HTTP request handler that forwards requests to upstream API."""
 
@@ -166,9 +181,12 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
         body = self.rfile.read(content_length) if content_length else b''
 
         target = urllib.parse.urlparse(self.config['target_url'])
+        request_path = urllib.parse.urlparse(self.path).path.rstrip('/')
+        is_messages = method == 'POST' and request_path == '/v1/messages'
         is_qwen_responses = (method == 'POST'
                              and target.hostname == 'qweneval.aliyuncs.com'
-                             and urllib.parse.urlparse(self.path).path.rstrip('/') == '/v1/responses')
+                             and request_path == '/v1/responses')
+        is_sensenova_messages = is_messages and target.hostname == 'token.sensenova.cn'
 
         # Map the model name and adapt parameters for the selected upstream.
         if body:
@@ -183,6 +201,22 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
                     )
                     if is_qwen_responses:
                         adapt_qwen_responses_request(data)
+                    if is_sensenova_messages:
+                        thinking = data.get('thinking')
+                        if isinstance(thinking, dict) and thinking.get('type') in ('adaptive', 'between_tools'):
+                            thinking['type'] = 'enabled'
+                    if is_messages:
+                        upstream_model = data['model']
+                        if incoming_model in model_mappings:
+                            override = self.config.get('reasoning_effort_overrides', {}).get(incoming_model)
+                        else:
+                            override = self.config.get('fallback_reasoning_effort')
+                        enabled = override if isinstance(override, bool) else (
+                            isinstance(upstream_model, str)
+                            and upstream_model.rsplit('/', 1)[-1].startswith('sensenova-')
+                        )
+                        if enabled:
+                            adapt_messages_reasoning_effort(data)
                     body = json.dumps(data).encode()
             except Exception:
                 pass

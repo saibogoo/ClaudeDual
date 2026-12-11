@@ -13,7 +13,7 @@ You need macOS 13 or later and a copy of Claude Desktop or Codex for each client
 1. Open the [latest DMG](https://github.com/saibogoo/ClaudeDual/releases/latest) and drag ClaudexDual to Applications. If macOS blocks the first launch, see the [installation guide](docs/安装说明.md).
 2. Select a client in the sidebar. Open **Configuration → New Profile** (配置 → 新建配置), name the profile, and choose a mode under **Advanced Settings** (高级设置).
 3. For local proxy or direct connections, enter the provider URL and API key. The Claude URL is on the main form and the Codex URL is under Advanced Settings. For CC Switch, enter the gateway URL.
-4. Set the upstream models and click **Create and Activate** (创建并激活). For an existing profile, save your changes and make sure the profile is active.
+4. Set the upstream models and save the profile, then click **Set as Current** (设为当前) to use it on the next launch.
 5. Open **Status** (状态). If prompted, click **Initialize** (一键初始化) to enable Claude Developer Mode or prepare the isolated Codex environment. Then click **Start Claude** or **Start Codex**.
 
 Both clients share the profile list and active profile. Each profile has one API key and connection mode, with separate endpoints and model settings for each client. If your providers require different keys, create or duplicate a profile and switch before launching the corresponding client.

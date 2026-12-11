@@ -40,6 +40,23 @@ for entry in catalog {
         precondition(ConfigProfile.updatingAliases([editable], fillEmpty: false) == [editable])
     }
 }
+let legacyRow = #"{"role":"Sonnet","displayName":"claude-sonnet-5-5","requestModel":"sensenova/sensenova-6.9-flash","supportsOneMillion":false}"#
+var row = try JSONDecoder().decode(ModelMapping.self, from: Data(legacyRow.utf8))
+precondition(row.mapReasoningEffort == nil && row.mapsReasoningEffortByDefault)
+row.mapReasoningEffort = false
+let encoded = try JSONEncoder().encode(row)
+let restored = try JSONDecoder().decode(ModelMapping.self, from: encoded)
+precondition(restored.mapReasoningEffort == false)
+var custom = ModelMapping(role: "Custom", displayName: "claude-sonnet-5", requestModel: "example-model", supportsOneMillion: false)
+precondition(!custom.mapsReasoningEffortByDefault)
+custom.mapReasoningEffort = true
+let fallback = ModelMapping(role: "Subagent", displayName: "", requestModel: "example-model", supportsOneMillion: false,
+                            mapReasoningEffort: true)
+p.modelMappings = [restored, custom, fallback]
+precondition(p.reasoningEffortOverrides["claude-sonnet-5-5"] == false)
+precondition(p.reasoningEffortOverrides["claude-sonnet-4-6"] == false)
+precondition(p.reasoningEffortOverrides["claude-sonnet-5"] == true)
+precondition(p.fallbackReasoningEffortOverride == true)
 print("Verified \(catalog.count) roles and \(ids.count - catalog.count) historical aliases")
 SWIFT
 swiftc -module-cache-path /private/tmp/claude-dual-swift-module-cache "$work/main.swift" -o "$work/check"

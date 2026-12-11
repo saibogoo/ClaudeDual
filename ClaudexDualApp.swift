@@ -39,6 +39,7 @@ struct ModelMapping: Identifiable, Codable, Equatable {
     var displayName: String
     var requestModel: String
     var supportsOneMillion: Bool
+    var mapReasoningEffort: Bool? = nil
 
     var id: String { role }
 
@@ -46,6 +47,12 @@ struct ModelMapping: Identifiable, Codable, Equatable {
 
     // Rows the user added beyond the fixed role set; only these can be removed.
     var isCustom: Bool { !Self.roles.contains(role) }
+
+    var mapsReasoningEffortByDefault: Bool {
+        requestModel.trimmingCharacters(in: .whitespacesAndNewlines)
+            .split(separator: "/", omittingEmptySubsequences: false)
+            .last?.hasPrefix("sensenova-") == true
+    }
 }
 
 // Codex sends whichever model ID the user picks in its desktop app, so extra
@@ -68,6 +75,23 @@ struct CodexCatalogModel: Identifiable, Codable, Equatable {
     var id: UUID
     var displayName: String
     var requestModel: String
+
+    // v1.3.4 requires this key. Current clients manage reasoning effort themselves.
+    var reasoningLevel: String = ""
+
+    init(id: UUID, displayName: String, requestModel: String) {
+        self.id = id
+        self.displayName = displayName
+        self.requestModel = requestModel
+    }
+
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        id = try values.decode(UUID.self, forKey: .id)
+        displayName = try values.decode(String.self, forKey: .displayName)
+        requestModel = try values.decode(String.self, forKey: .requestModel)
+        reasoningLevel = try values.decodeIfPresent(String.self, forKey: .reasoningLevel) ?? ""
+    }
 
     static func clientEffortLine(in toml: String) -> String? {
         for line in toml.split(whereSeparator: \.isNewline) {
@@ -303,18 +327,30 @@ struct ConfigProfile: Identifiable, Codable, Equatable {
         }
     }
 
-    var effectiveModelMappingTargets: [String: String] {
-        effectiveModelMappings.reduce(into: [String: String]()) { result, mapping in
+    private var effectiveModelMappingRoutes: [String: ModelMapping] {
+        effectiveModelMappings.reduce(into: [String: ModelMapping]()) { result, mapping in
             guard mapping.role != "Subagent", !mapping.displayName.isEmpty else { return }
             // Route historical conversations without advertising duplicate models.
             // Explicit mappings always win, regardless of row order.
             if mapping.displayName == Self.defaultRoleDisplayNames[mapping.role] {
                 for alias in Self.previousRoleAliases[mapping.role] ?? [] where result[alias] == nil {
-                    result[alias] = mapping.requestModel
+                    result[alias] = mapping
                 }
             }
-            result[mapping.displayName] = mapping.requestModel
+            result[mapping.displayName] = mapping
         }
+    }
+
+    var effectiveModelMappingTargets: [String: String] {
+        effectiveModelMappingRoutes.mapValues(\.requestModel)
+    }
+
+    var reasoningEffortOverrides: [String: Bool] {
+        effectiveModelMappingRoutes.compactMapValues(\.mapReasoningEffort)
+    }
+
+    var fallbackReasoningEffortOverride: Bool? {
+        effectiveModelMappings.first(where: { $0.role == "Subagent" })?.mapReasoningEffort
     }
 
     var effectiveOneMillionModels: [String] {
@@ -444,6 +480,70 @@ struct ConfigProfile: Identifiable, Codable, Equatable {
             return String(key.prefix(12)) + "****" + String(key.suffix(4))
         }
         return key
+    }
+}
+
+// Versioned recovery copies never contain credential values.
+struct ProfileArchive: Codable {
+    let version: Int
+    let profiles: [ConfigProfile]
+    let active: UUID?
+
+    init(_ profiles: [ConfigProfile], active: UUID?) {
+        version = 1
+        self.profiles = profiles.map { var p = $0; p.apiKey = ""; return p }
+        self.active = active
+    }
+
+    static func valid(_ profiles: [ConfigProfile]) -> Bool {
+        !profiles.isEmpty && Set(profiles.map(\.id)).count == profiles.count
+    }
+
+    static func salvage(_ data: Data?) -> [ConfigProfile] {
+        guard let data, let rows = try? JSONSerialization.jsonObject(with: data) as? [Any] else {
+            return []
+        }
+        var seen = Set<UUID>()
+        return rows.compactMap { row in
+            guard row is [String: Any], let bytes = try? JSONSerialization.data(withJSONObject: row),
+                  let p = try? JSONDecoder().decode(ConfigProfile.self, from: bytes),
+                  seen.insert(p.id).inserted else { return nil }
+            return p
+        }
+    }
+
+    static func read(_ url: URL) throws -> Self {
+        let archive = try JSONDecoder().decode(Self.self, from: Data(contentsOf: url))
+        guard archive.version == 1, valid(archive.profiles),
+              archive.profiles.allSatisfy({ $0.apiKey.isEmpty }) else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        return archive
+    }
+
+    static func history(_ directory: URL) -> [URL] {
+        let files = (try? FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)) ?? []
+        return files.filter { $0.lastPathComponent.hasPrefix("profiles-") && $0.pathExtension == "json" }
+            .sorted { $0.lastPathComponent > $1.lastPathComponent }
+    }
+
+    func write(to url: URL) throws {
+        guard Self.valid(profiles) else { throw CocoaError(.fileWriteUnknown) }
+        let fm = FileManager.default
+        let dir = url.deletingLastPathComponent()
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let bytes = try encoder.encode(self)
+        if fm.fileExists(atPath: url.path) {
+            _ = try Self.read(url)
+            let previous = try Data(contentsOf: url)
+            if previous == bytes { return }
+            let name = "profiles-\(Date().timeIntervalSince1970)-\(UUID().uuidString).json"
+            try previous.write(to: dir.appendingPathComponent(name), options: .atomic)
+        }
+        try bytes.write(to: url, options: .atomic)
+        for file in Self.history(dir).dropFirst(10) { try? fm.removeItem(at: file) }
     }
 }
 
@@ -1073,14 +1173,14 @@ extension View {
 // MARK: - Tab Enumeration
 
 enum AppTab: String, CaseIterable {
-    case status = "状态"
+    case status = "启动页"
     case configuration = "配置"
     case logs = "日志"
     case about = "关于"
 
     var icon: String {
         switch self {
-        case .status: return "gauge.with.dots.needle.67percent"
+        case .status: return "house"
         case .configuration: return "gearshape.2"
         case .logs: return "doc.text.below.ecg"
         case .about: return "info.circle"
@@ -1296,6 +1396,15 @@ class ClaudexDualManager: ObservableObject {
     private let proxyAPIKeyEnvironment = "CLAUDE_DUAL_PROXY_API_KEY"
     private let codexAPIKeyEnvironment = "CLAUDE_DUAL_CODEX_API_KEY"
 
+    @Published private(set) var profileWarning: String?
+    @Published private(set) var profilesReadOnly = false
+    private var originalProfileData: Data?
+    private var originalActiveID: String?
+    private var archiveURL: URL {
+        URL(fileURLWithPath: codexDataDir).deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("ProfileBackups/profiles.json")
+    }
+
     private let defaults = UserDefaults.standard
     private let profilesKey = "ck.profiles"
     private let activeProfileKey = "ck.activeProfileId"
@@ -1370,21 +1479,44 @@ class ClaudexDualManager: ObservableObject {
     // MARK: - Profile Management
 
     private func loadProfiles() {
-        migrateSplitUICheckProfilesIfNeeded()
-
+        let first = loadProfilesFromDefaults(defaults)
+        let damaged = defaults.object(forKey: profilesKey) != nil && first == nil
+        let fm = FileManager.default
+        let archive = try? ProfileArchive.read(archiveURL)
+        let brokenArchive = archive == nil && fm.fileExists(atPath: archiveURL.path)
+        let history = ProfileArchive.history(archiveURL.deletingLastPathComponent())
+        let recovery = archive ?? history.lazy.compactMap { try? ProfileArchive.read($0) }.first
+        let missing = first.map { isPlaceholderProfiles($0.profiles) } ?? true
+        let useRecovery = missing && recovery.map { !isPlaceholderProfiles($0.profiles) } == true
+        let split = UserDefaults(suiteName: splitUICheckDefaultsDomain)
+        let invalidSplit = !defaults.bool(forKey: splitUICheckMigrationKey) &&
+            split?.object(forKey: profilesKey) != nil && split.flatMap(loadProfilesFromDefaults) == nil
+        if damaged || brokenArchive || invalidSplit || (archive == nil && !history.isEmpty) {
+            profilesReadOnly = true
+            profileWarning = "配置读取异常，已切换为只读并保留原文件。请从备份恢复后重新启动。"
+        }
+        if !profilesReadOnly && !useRecovery { migrateSplitUICheckProfilesIfNeeded() }
+        originalProfileData = defaults.data(forKey: profilesKey)
+        originalActiveID = defaults.string(forKey: activeProfileKey)
         let loaded = loadProfilesFromDefaults(defaults)
         let legacyLoaded = bestLegacyProfiles()
-        let selected = shouldPreferLegacyProfiles(current: loaded?.profiles, legacy: legacyLoaded?.profiles) ? legacyLoaded : loaded
+        var selected = shouldPreferLegacyProfiles(current: loaded?.profiles, legacy: legacyLoaded?.profiles) ? legacyLoaded : loaded
+        if useRecovery, let recovery {
+            selected = (recovery.profiles, recovery.active, nil)
+            if !profilesReadOnly { profileWarning = "已从本地备份加载配置，保存修改后同步至偏好设置。" }
+        } else if damaged {
+            let rows = ProfileArchive.salvage(originalProfileData)
+            if !rows.isEmpty { selected = (rows, originalActiveID.flatMap(UUID.init(uuidString:)), nil) }
+        }
 
         if let selected = selected {
             profiles = selected.profiles
             activeProfileId = selected.activeProfileId
             if let port = selected.proxyPort, port > 1024 && port < 65535 {
                 proxyPort = port
-                defaults.set(port, forKey: proxyPortKey)
             }
         } else {
-            profiles = [ConfigProfile.makeDefault()]
+            profiles = profilesReadOnly ? [] : [ConfigProfile.makeDefault()]
         }
 
         normalizeProfiles()
@@ -1398,7 +1530,11 @@ class ClaudexDualManager: ObservableObject {
             }
         }
 
-        saveProfilesToDefaults()
+        // Ordinary launches must never rewrite the source, including a failed decode.
+        if !profilesReadOnly && !fm.fileExists(atPath: archiveURL.path) && !isPlaceholderProfiles(profiles) {
+            do { try ProfileArchive(profiles, active: activeProfileId).write(to: archiveURL) }
+            catch { profileWarning = "未能创建配置备份，请检查磁盘空间和权限。" }
+        }
     }
 
     // Some earlier ClaudexDual builds were launched with an isolated bundle
@@ -1428,17 +1564,25 @@ class ClaudexDualManager: ObservableObject {
         guard let data = try? JSONEncoder().encode(merged), !merged.isEmpty else {
             return
         }
-        defaults.set(data, forKey: profilesKey)
-
         let validLegacyActiveId = legacy.activeProfileId.flatMap { id in
             merged.contains(where: { $0.id == id }) ? id : nil
         }
         let validCurrentActiveId = current?.activeProfileId.flatMap { id in
             merged.contains(where: { $0.id == id }) ? id : nil
         }
-        if let activeId = validLegacyActiveId ?? validCurrentActiveId ?? merged.first?.id {
-            defaults.set(activeId.uuidString, forKey: activeProfileKey)
+        let activeId = validLegacyActiveId ?? validCurrentActiveId ?? merged.first?.id
+        do {
+            if let current, !FileManager.default.fileExists(atPath: archiveURL.path) {
+                try ProfileArchive(current.profiles, active: current.activeProfileId).write(to: archiveURL)
+            }
+            try ProfileArchive(merged, active: activeId).write(to: archiveURL)
+        } catch {
+            profilesReadOnly = true
+            profileWarning = "无法备份迁移前的配置，已停止迁移并保留原始数据。"
+            return
         }
+        defaults.set(data, forKey: profilesKey)
+        defaults.set(activeId?.uuidString, forKey: activeProfileKey)
 
         if let port = legacy.proxyPort, port > 1024 && port < 65535 {
             defaults.set(port, forKey: proxyPortKey)
@@ -1455,7 +1599,7 @@ class ClaudexDualManager: ObservableObject {
     private func loadProfilesFromDefaults(_ store: UserDefaults) -> (profiles: [ConfigProfile], activeProfileId: UUID?, proxyPort: Int?)? {
         guard let data = store.data(forKey: profilesKey),
               let decoded = try? JSONDecoder().decode([ConfigProfile].self, from: data),
-              !decoded.isEmpty else {
+              ProfileArchive.valid(decoded) else {
             return nil
         }
 
@@ -1499,7 +1643,13 @@ class ClaudexDualManager: ObservableObject {
 
     private func isPlaceholderProfiles(_ candidate: [ConfigProfile]) -> Bool {
         guard candidate.count == 1, let profile = candidate.first else { return false }
-        return profile.name == ConfigProfile.makeDefault().name &&
+        let template = ConfigProfile.makeDefault()
+        return profile.name == template.name &&
+            profile.effectiveClaudeApiBaseUrl == template.effectiveClaudeApiBaseUrl &&
+            profile.effectiveCodexApiBaseUrl == template.effectiveCodexApiBaseUrl &&
+            profile.effectiveProxyMode == template.effectiveProxyMode &&
+            profile.effectiveCodexModelCatalog.allSatisfy { $0.requestModel == ConfigProfile.defaultUpstreamModel } &&
+            profile.effectiveModelMappings.allSatisfy { $0.requestModel == ConfigProfile.defaultUpstreamModel } &&
             profile.effectiveApiKey.isEmpty &&
             profile.effectiveUpstreamModel == ConfigProfile.defaultUpstreamModel
     }
@@ -1548,16 +1698,38 @@ class ClaudexDualManager: ObservableObject {
         }
     }
 
-    private func saveProfilesToDefaults() {
-        if let data = try? JSONEncoder().encode(profiles) {
-            defaults.set(data, forKey: profilesKey)
+    private func canChangeProfiles() -> Bool {
+        guard !profilesReadOnly else { return false }
+        guard defaults.data(forKey: profilesKey) == originalProfileData,
+              defaults.string(forKey: activeProfileKey) == originalActiveID else {
+            profilesReadOnly = true
+            profileWarning = "其他窗口或版本已修改配置。请重新启动后再编辑，避免覆盖新数据。"
+            return false
         }
-        if let id = activeProfileId {
-            defaults.set(id.uuidString, forKey: activeProfileKey)
+        return true
+    }
+
+    @discardableResult
+    private func saveProfilesToDefaults() -> Bool {
+        guard canChangeProfiles() else { return false }
+        do {
+            let data = try JSONEncoder().encode(profiles)
+            try ProfileArchive(profiles, active: activeProfileId).write(to: archiveURL)
+            defaults.set(data, forKey: profilesKey)
+            defaults.set(activeProfileId?.uuidString, forKey: activeProfileKey)
+            originalProfileData = data
+            originalActiveID = activeProfileId?.uuidString
+            profileWarning = nil
+            return true
+        } catch {
+            profilesReadOnly = true
+            profileWarning = "配置备份或保存失败，未覆盖偏好设置。请检查磁盘权限和空间后重新启动。"
+            return false
         }
     }
 
-    func addProfile(name: String, apiBaseUrl: String, apiKey: String, authScheme: String, modelName: String, allowedHosts: String, proxyMode: String? = nil, ccSwitchUrl: String? = nil, claudeApiBaseUrl: String? = nil, codexApiBaseUrl: String? = nil, modelMappingNames: String? = nil, modelMappings: [ModelMapping]? = nil, codexDisplayName: String? = nil, codexRequestModel: String? = nil, codexExtraMappings: [CodexModelMapping]? = nil, codexModelCatalog: [CodexCatalogModel]? = nil) -> ConfigProfile {
+    func addProfile(name: String, apiBaseUrl: String, apiKey: String, authScheme: String, modelName: String, allowedHosts: String, proxyMode: String? = nil, ccSwitchUrl: String? = nil, claudeApiBaseUrl: String? = nil, codexApiBaseUrl: String? = nil, modelMappingNames: String? = nil, modelMappings: [ModelMapping]? = nil, codexDisplayName: String? = nil, codexRequestModel: String? = nil, codexExtraMappings: [CodexModelMapping]? = nil, codexModelCatalog: [CodexCatalogModel]? = nil) -> ConfigProfile? {
+        guard canChangeProfiles() else { return nil }
         var profile = ConfigProfile(
             id: UUID(),
             name: name.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -1579,20 +1751,24 @@ class ClaudexDualManager: ObservableObject {
             client: nil
         )
         if !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            _ = storeProfileApiKey(apiKey, profileId: profile.id)
+            guard storeProfileApiKey(apiKey, profileId: profile.id) else {
+                profileWarning = "钥匙串写入失败，未创建配置。"
+                return nil
+            }
             profile.apiKey = ""
         }
         profiles.append(profile)
-        saveProfilesToDefaults()
+        guard saveProfilesToDefaults() else { return nil }
         addLog("➕ 已添加配置: \(name)", type: .info)
         return profile
     }
 
     func updateProfile(id: UUID, name: String, apiBaseUrl: String, apiKey: String, authScheme: String, modelName: String, allowedHosts: String, proxyMode: String?, ccSwitchUrl: String?, claudeApiBaseUrl: String? = nil, codexApiBaseUrl: String? = nil, modelMappingNames: String? = nil, modelMappings: [ModelMapping]? = nil, codexDisplayName: String? = nil, codexRequestModel: String? = nil, codexExtraMappings: [CodexModelMapping]? = nil, codexModelCatalog: [CodexCatalogModel]? = nil) {
+        guard canChangeProfiles() else { return }
         guard let index = profiles.firstIndex(where: { $0.id == id }) else { return }
+        let previous = profiles[index]
         profiles[index].name = name.trimmingCharacters(in: .whitespacesAndNewlines)
         profiles[index].apiBaseUrl = apiBaseUrl.trimmingCharacters(in: .whitespacesAndNewlines)
-        profiles[index].apiKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         profiles[index].authScheme = authScheme
         profiles[index].modelName = modelName.trimmingCharacters(in: .whitespacesAndNewlines)
         profiles[index].modelMappingNames = modelMappingNames?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1607,23 +1783,21 @@ class ClaudexDualManager: ObservableObject {
         profiles[index].claudeApiBaseUrl = claudeApiBaseUrl
         profiles[index].codexApiBaseUrl = codexApiBaseUrl
         if !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            _ = storeProfileApiKey(apiKey, profileId: id)
+            guard storeProfileApiKey(apiKey, profileId: id) else {
+                profiles[index] = previous
+                profileWarning = "钥匙串写入失败，未保存更改。"
+                return
+            }
             profiles[index].apiKey = ""
         }
-        saveProfilesToDefaults()
+        guard saveProfilesToDefaults() else { return }
 
-        if sharedActiveProfileId == id {
-            if isProxyRunning { _ = startProxy(for: .claude) }
-            if isCodexProxyRunning { _ = startProxy(for: .codex) }
-            _ = saveConfigToDisk(for: .claude)
-            _ = saveConfigToDisk(for: .codex)
-            addLog("✅ 已更新并激活配置: \(name)", type: .success)
-        } else {
-            addLog("✅ 已更新配置: \(name)", type: .success)
-        }
+        if sharedActiveProfileId == id { applySelectedProfile() }
+        addLog("✅ 已更新配置: \(name)", type: .success)
     }
 
     func deleteProfile(id: UUID) {
+        guard canChangeProfiles() else { return }
         guard profiles.count > 1 else {
             addLog("⚠️ 至少需要保留一个配置", type: .warning)
             return
@@ -1633,40 +1807,58 @@ class ClaudexDualManager: ObservableObject {
         profiles.remove(at: index)
         profileApiKeyCache.removeValue(forKey: id)
         attemptedKeychainLookups.remove(id)
+        let wasActive = sharedActiveProfileId == id
+        if wasActive { activeProfileId = profiles.first?.id }
+        guard saveProfilesToDefaults() else { return }
         deleteProfileApiKey(profileId: id)
+        if wasActive { applySelectedProfile() }
 
-        if sharedActiveProfileId == id {
-            activeProfileId = profiles.first?.id
-            saveConfigToDisk(for: .claude)
-            _ = saveConfigToDisk(for: .codex)
-        }
-
-        saveProfilesToDefaults()
         addLog("🗑 已删除配置: \(name)", type: .info)
     }
 
     func activateProfile(id: UUID) {
-        guard profiles.contains(where: { $0.id == id }) else { return }
+        guard activeProfileId != id, canChangeProfiles(),
+              profiles.contains(where: { $0.id == id }) else { return }
+        let previous = activeProfileId
         activeProfileId = id
-        saveProfilesToDefaults()
-        if isProxyRunning { _ = startProxy(for: .claude) }
-        if isCodexProxyRunning { _ = startProxy(for: .codex) }
-        _ = saveConfigToDisk(for: .claude)
-        _ = saveConfigToDisk(for: .codex)
-        if let name = activeProfile?.name {
-            addLog("🔀 已切换到配置: \(name)", type: .info)
+        guard saveProfilesToDefaults() else {
+            activeProfileId = previous
+            return
+        }
+        applySelectedProfile()
+    }
+
+    var selectedNeedsProfileRestart: Bool {
+        selectedIsInstanceRunning && defaults.bool(forKey: "ck.pendingProfile.\(selectedClient.rawValue)")
+    }
+
+    private func applySelectedProfile() {
+        var failed: [String] = []
+        for client in ManagedClient.allCases {
+            defaults.set(true, forKey: "ck.pendingProfile.\(client.rawValue)")
+            let busy = client == .claude
+                ? isInstanceRunning || isInstanceStarting || isInstanceStopping
+                : isCodexInstanceRunning || isCodexInstanceStarting || isCodexInstanceStopping
+            if !busy && !saveConfigToDisk(for: client) { failed.append(client.title) }
+        }
+        if !failed.isEmpty {
+            profileWarning = "已保存所选配置，\(failed.joined(separator: "、")) 的启动文件写入失败。请查看日志。"
         }
     }
 
     func duplicateProfile(id: UUID) {
+        guard canChangeProfiles() else { return }
         guard let profile = profiles.first(where: { $0.id == id }) else { return }
         var copy = profile
         copy.id = UUID()
         copy.name = profile.name + " 副本"
-        _ = storeProfileApiKey(apiKey(for: profile), profileId: copy.id)
+        guard storeProfileApiKey(apiKey(for: profile), profileId: copy.id) else {
+            profileWarning = "钥匙串写入失败，未复制配置。"
+            return
+        }
         copy.apiKey = ""
         profiles.append(copy)
-        saveProfilesToDefaults()
+        guard saveProfilesToDefaults() else { return }
         addLog("📋 已复制配置: \(profile.name)", type: .info)
     }
 
@@ -1790,8 +1982,12 @@ class ClaudexDualManager: ObservableObject {
             "model_names": profile.effectiveModelMappingNames,
             "default_model_names": ConfigProfile.aliasCatalog.map(\.current),
             "model_mappings": profile.effectiveModelMappingTargets,
+            "reasoning_effort_overrides": profile.reasoningEffortOverrides,
             "one_million_models": profile.effectiveOneMillionModels
         ]
+        if let override = profile.fallbackReasoningEffortOverride {
+            proxyConfig["fallback_reasoning_effort"] = override
+        }
         let proxyApiKey = apiKey(for: profile)
         if !proxyApiKey.isEmpty {
             proxyConfig["api_key_env"] = proxyAPIKeyEnvironment
@@ -2062,6 +2258,7 @@ class ClaudexDualManager: ObservableObject {
 
     @discardableResult
     func saveConfigToDisk(for client: ManagedClient? = nil) -> Bool {
+        guard canChangeProfiles() else { return false }
         let targetClient = client ?? selectedClient
         if targetClient == .codex {
             return saveCodexConfigToDisk()
@@ -2304,6 +2501,7 @@ class ClaudexDualManager: ObservableObject {
     }
 
     func enableDeveloperMode() {
+        guard canChangeProfiles() else { return }
         if selectedClient == .codex {
             guard !isCodexInstanceStarting && !isCodexInstanceStopping else {
                 addLog("⚠️ Codex 操作进行中，请稍候", type: .warning, client: .codex)
@@ -2402,19 +2600,21 @@ class ClaudexDualManager: ObservableObject {
     }
 
     func resetToDefaults() {
-        stopClaudeProxy()
-        stopCodexProxy()
-        profiles.forEach { deleteProfileApiKey(profileId: $0.id) }
-        try? FileManager.default.removeItem(atPath: configDir)
-        try? FileManager.default.removeItem(atPath: codexDataDir)
+        guard canChangeProfiles() else { return }
+        let previous = profiles
         let profile = ConfigProfile.makeDefault()
         profiles = [profile]
         activeProfileId = profile.id
+        guard saveProfilesToDefaults() else { return }
+        stopClaudeProxy()
+        stopCodexProxy()
+        previous.forEach { deleteProfileApiKey(profileId: $0.id) }
+        try? FileManager.default.removeItem(atPath: configDir)
+        try? FileManager.default.removeItem(atPath: codexDataDir)
         proxyPort = 3456
         codexProxyPort = 3460
         defaults.set(proxyPort, forKey: proxyPortKey)
         defaults.set(codexProxyPort, forKey: codexProxyPortKey)
-        saveProfilesToDefaults()
         _ = saveConfigToDisk(for: .claude)
         _ = saveConfigToDisk(for: .codex)
         addLog("🔄 已恢复默认配置", type: .info)
@@ -2539,6 +2739,7 @@ class ClaudexDualManager: ObservableObject {
     }
 
     func startInstance() {
+        guard canChangeProfiles() else { return }
         if selectedClient == .codex {
             startCodexInstance()
             return
@@ -2576,7 +2777,10 @@ class ClaudexDualManager: ObservableObject {
             let modeName = profile.isCcSwitchMode ? "CC-Switch" : "直连"
             addLog("⏳ 正在启动 (\(modeName) 模式)...", type: .info)
             isProxyRunning = false
-            saveConfigToDisk(for: .claude)
+            guard saveConfigToDisk(for: .claude) else {
+                isInstanceStarting = false
+                return
+            }
             launchClaudeInstance()
         } else {
             // Local proxy mode: start proxy first, then configure and launch
@@ -2591,7 +2795,12 @@ class ClaudexDualManager: ObservableObject {
                     self.addLog("❌ 代理端口未监听，已取消启动。请先解决代理端口或 Python 环境问题。", type: .error)
                     return
                 }
-                self.saveConfigToDisk(for: .claude)
+                guard self.activeProfile == profile, self.saveConfigToDisk(for: .claude) else {
+                    self.stopClaudeProxy()
+                    self.isInstanceStarting = false
+                    self.addLog("配置已变更或写入失败，请重新启动 Claude。", type: .warning, client: .claude)
+                    return
+                }
                 self.launchClaudeInstance()
             }
         }
@@ -2623,6 +2832,7 @@ class ClaudexDualManager: ObservableObject {
         }
         do {
             try task.run()
+            defaults.removeObject(forKey: "ck.pendingProfile.claude")
             addLog("🚀 正在启动隔离实例...", type: .info)
         } catch {
             addLog("❌ 启动失败: \(error.localizedDescription)", type: .error)
@@ -2688,7 +2898,9 @@ class ClaudexDualManager: ObservableObject {
                 self.addLog("❌ Codex 代理端口未监听，已取消启动", type: .error, client: .codex)
                 return
             }
-            guard self.saveCodexConfigToDisk() else {
+            guard self.activeProfile == profile, self.saveCodexConfigToDisk() else {
+                self.stopCodexProxy()
+                self.addLog("配置已变更或写入失败，请重新启动 Codex。", type: .warning, client: .codex)
                 self.isCodexInstanceStarting = false
                 return
             }
@@ -2741,6 +2953,7 @@ class ClaudexDualManager: ObservableObject {
         }
         do {
             try task.run()
+            defaults.removeObject(forKey: "ck.pendingProfile.codex")
             addLog("🚀 正在启动 Codex 隔离实例...", type: .info, client: .codex)
         } catch {
             isCodexInstanceStarting = false
@@ -3154,7 +3367,7 @@ struct AppSidebar: View {
         let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
         return Button {
             manager.selectedClient = client
-            if selectedTab == .about { selectedTab = .status }
+            selectedTab = .status
         } label: {
             HStack(spacing: 10) {
                 ClientLogo(client: client, size: 44)
@@ -3184,7 +3397,8 @@ struct AppSidebar: View {
         .buttonStyle(.plain)
         .accessibilityLabel("\(client.desktopTitle)，\(status)")
         .accessibilityAddTraits(selected ? .isSelected : [])
-        .help("切换到 \(client.desktopTitle)")
+        .accessibilityHint("打开\(client.title)启动页")
+        .help("打开 \(client.desktopTitle) 启动页")
     }
 
     private var currentAppearance: AppAppearance {
@@ -3259,7 +3473,7 @@ struct StatusTab: View {
             VStack(alignment: .leading, spacing: 18) {
                 PageHeader(
                     client: manager.selectedClient,
-                    eyebrow: "运行概览",
+                    eyebrow: "启动页",
                     title: manager.selectedClient.desktopTitle,
                     subtitle: "管理隔离实例、运行环境与代理服务"
                 ) {
@@ -3337,17 +3551,20 @@ struct StatusTab: View {
     }
 
     private var proxyStatusText: String {
+        if manager.selectedNeedsProfileRestart { return "待切换" }
         if manager.activeProfile?.isCcSwitchMode == true { return "CC-Switch" }
         if manager.activeProfile?.isDirectMode == true { return "直连" }
         return manager.selectedIsProxyRunning ? "运行中" : "未运行"
     }
 
     private var proxyStatusColor: Color {
+        if manager.selectedNeedsProfileRestart { return AppTheme.warning }
         if manager.activeProfile?.isCcSwitchMode == true || manager.activeProfile?.isDirectMode == true { return AppTheme.info }
         return manager.selectedIsProxyRunning ? AppTheme.success : Color.secondary
     }
 
     private var proxyDetail: String {
+        if manager.selectedNeedsProfileRestart { return "重启后使用所选配置" }
         if let profile = manager.activeProfile, profile.isCcSwitchMode {
             return profile.effectiveCcSwitchUrl
         }
@@ -3403,7 +3620,7 @@ struct ActiveProfileCard: View {
                     Image(systemName: "checkmark.shield.fill")
                         .font(.system(size: 15, weight: .semibold))
                         .foregroundColor(manager.selectedClient.tint)
-                    Text("当前配置")
+                    Text(manager.selectedNeedsProfileRestart ? "待应用配置 · 停止并重新启动后生效" : "当前配置")
                         .font(.system(size: 15, weight: .bold))
                     Text(instanceStatusText)
                         .font(.system(size: 11, weight: .semibold))
@@ -3654,19 +3871,11 @@ struct ActionButton: View {
 
 struct ConfigurationTab: View {
     @ObservedObject var manager: ClaudexDualManager
-    @State private var selectedProfileId: UUID?
     @State private var isNewProfile = false
+    @State private var editingProfileID: UUID?
 
-    // Switching tabs rebuilds this view, so the state starts empty again.
-    // Resolving the fallback here instead of in onAppear means the first
-    // frame already shows the editor, rather than the placeholder that then
-    // gets swapped out a frame later — which read as the page jumping.
-    private var effectiveProfileId: UUID? {
-        selectedProfileId ?? manager.sharedActiveProfileId ?? manager.sharedProfiles.first?.id
-    }
-
-    var selectedProfile: ConfigProfile? {
-        manager.sharedProfiles.first { $0.id == effectiveProfileId }
+    private var editingProfile: ConfigProfile? {
+        manager.sharedProfiles.first { $0.id == editingProfileID } ?? manager.activeProfile
     }
 
     var body: some View {
@@ -3675,11 +3884,10 @@ struct ConfigurationTab: View {
                 client: manager.selectedClient,
                 eyebrow: "共享配置",
                 title: "\(manager.selectedClient.title) 推理配置",
-                subtitle: "两个客户端共用配置列表和认证信息，模型映射分别设置"
+                subtitle: "点选配置可查看或编辑。点击「设为当前」后，两个客户端下次启动时使用该配置。"
             ) {
                 Button(action: {
                     isNewProfile = true
-                    selectedProfileId = nil
                 }) {
                     Label("新建配置", systemImage: "plus")
                         .font(.system(size: 13, weight: .semibold))
@@ -3691,6 +3899,9 @@ struct ConfigurationTab: View {
                 .buttonStyle(.plain)
             }
 
+            if let warning = manager.profileWarning {
+                Label(warning, systemImage: "exclamationmark.triangle").foregroundColor(.orange)
+            }
             HStack(spacing: 0) {
             // Left: Profile List
             VStack(spacing: 0) {
@@ -3715,26 +3926,20 @@ struct ConfigurationTab: View {
                                 client: manager.selectedClient,
                                 profile: profile,
                                 isActive: manager.sharedActiveProfileId == profile.id,
-                                isSelected: !isNewProfile && effectiveProfileId == profile.id
+                                isSelected: !isNewProfile && editingProfile?.id == profile.id
                             )
                             .contentShape(Rectangle())
                             .onTapGesture {
                                 isNewProfile = false
-                                selectedProfileId = profile.id
+                                editingProfileID = profile.id
                             }
                             .contextMenu {
-                                Button("设为当前配置") {
-                                    manager.activateProfile(id: profile.id)
-                                }
                                 Button("复制配置") {
                                     manager.duplicateProfile(id: profile.id)
                                 }
                                 Divider()
                                 Button("删除") {
                                     manager.deleteProfile(id: profile.id)
-                                    if selectedProfileId == profile.id {
-                                        selectedProfileId = manager.sharedProfiles.first?.id
-                                    }
                                 }
                                 .disabled(manager.sharedProfiles.count <= 1)
                             }
@@ -3754,7 +3959,7 @@ struct ConfigurationTab: View {
                     manager: manager,
                     profile: nil,
                     onSave: { newProfile in
-                        let profile = manager.addProfile(
+                        guard let profile = manager.addProfile(
                             name: newProfile.name,
                             apiBaseUrl: newProfile.apiBaseUrl,
                             apiKey: newProfile.apiKey,
@@ -3771,19 +3976,17 @@ struct ConfigurationTab: View {
                             codexRequestModel: newProfile.codexRequestModel,
                             codexExtraMappings: newProfile.codexExtraMappings,
                             codexModelCatalog: newProfile.codexModelCatalog
-                        )
-                        manager.activateProfile(id: profile.id)
+                        ) else { return }
+                        editingProfileID = profile.id
                         isNewProfile = false
-                        selectedProfileId = profile.id
                     },
                     onCancel: {
                         isNewProfile = false
-                        selectedProfileId = manager.sharedProfiles.first?.id
                     }
                 )
                 .id("new-profile")
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if let profile = selectedProfile {
+            } else if let profile = editingProfile {
                 ProfileEditor(
                     manager: manager,
                     profile: profile,
@@ -3825,13 +4028,9 @@ struct ConfigurationTab: View {
             .appCard(cornerRadius: 10)
             .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         }
+        .disabled(manager.profilesReadOnly)
         .padding(28)
         .pageContent()
-        .onAppear {
-            if selectedProfileId == nil && !isNewProfile {
-                selectedProfileId = effectiveProfileId
-            }
-        }
     }
 }
 
@@ -4138,6 +4337,9 @@ struct ProfileEditor: View {
                         .foregroundColor(AppTheme.muted)
                 }
                 claudeModelMappingGrid
+                if proxyMode == "localProxy" {
+                    claudeReasoningCompatibility
+                }
             } else {
                 codexModelCatalogEditor
             }
@@ -4149,6 +4351,41 @@ struct ProfileEditor: View {
     }
 
     private var mappingClientColor: Color { selectedMappingClient.tint }
+
+    private var claudeReasoningCompatibility: some View {
+        DisclosureGroup("思考等级兼容") {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("将 Claude 指定的思考等级转为上游的 reasoning_effort。未指定时使用上游默认值。")
+                    .font(.caption)
+                    .foregroundColor(AppTheme.muted)
+                ForEach($modelMappings) { $mapping in
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(mapping.role == "Subagent" ? "Subagent（兜底）" : mapping.displayName.isEmpty ? mapping.role : mapping.displayName)
+                                .font(.system(size: 12, weight: .medium))
+                            if !mapping.requestModel.isEmpty {
+                                Text(mapping.requestModel)
+                                    .font(.caption)
+                                    .foregroundColor(AppTheme.muted)
+                                    .lineLimit(1)
+                            }
+                        }
+                        Spacer()
+                        Picker("思考等级兼容 · \(mapping.role)", selection: $mapping.mapReasoningEffort) {
+                            Text(mapping.mapsReasoningEffortByDefault ? "自动（开启）" : "自动（关闭）")
+                                .tag(nil as Bool?)
+                            Text("开启").tag(true as Bool?)
+                            Text("关闭").tag(false as Bool?)
+                        }
+                        .labelsHidden()
+                        .frame(width: 120)
+                    }
+                }
+            }
+            .padding(.top, 8)
+        }
+        .font(.system(size: 12, weight: .semibold))
+    }
 
     // Plain HStack rows rather than a Grid: Grid sizes every column to its
     // content, which left the request-model field narrow with dead space at
@@ -4600,7 +4837,7 @@ struct ProfileEditor: View {
             .disabled(!canSave)
             .animation(.easeInOut(duration: 0.18), value: canSave)
             .animation(.easeInOut(duration: 0.18), value: showSavedFeedback)
-            .help(canSave ? (isNew ? "创建并激活新配置" : "保存修改") : "没有未保存的修改")
+            .help(canSave ? (isNew ? "保存新配置" : "保存修改") : "没有未保存的修改")
 
             if !isNew, let profile = profile {
                 profileActions(profile)
@@ -4610,7 +4847,7 @@ struct ProfileEditor: View {
 
     private var saveButtonTitle: String {
         if showSavedFeedback { return "已保存" }
-        return isNew ? "创建并激活" : "保存配置"
+        return isNew ? "创建配置" : "保存配置"
     }
 
     private var saveButtonForeground: Color {
@@ -4645,16 +4882,12 @@ struct ProfileEditor: View {
         let isCurrent = manager.sharedActiveProfileId == profile.id
         return HStack(spacing: 10) {
             Button(action: { manager.activateProfile(id: profile.id) }) {
-                Label(isCurrent ? "当前配置" : "设为当前", systemImage: isCurrent ? "checkmark.circle.fill" : "arrow.left.arrow.right.circle")
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundColor(isCurrent ? AppTheme.muted : AppTheme.ink)
-                    .padding(.horizontal, 12)
-                    .frame(minHeight: 32)
-                    .background(AppTheme.surface, in: RoundedRectangle(cornerRadius: 8))
-                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(AppTheme.border, lineWidth: 1))
+                Label(isCurrent ? "当前配置" : "设为当前",
+                      systemImage: isCurrent ? "checkmark.circle.fill" : "arrow.left.arrow.right.circle")
             }
-            .buttonStyle(.plain)
-            .disabled(isCurrent)
+            .buttonStyle(.bordered)
+            .disabled(isCurrent || canSave)
+            .help(canSave ? "请先保存修改" : "将此配置用于下次启动")
 
             Button(action: { manager.duplicateProfile(id: profile.id) }) {
                 Label("复制", systemImage: "doc.on.doc")
@@ -4730,6 +4963,7 @@ struct ProfileEditor: View {
     }
 
     private func save() {
+        guard !manager.profilesReadOnly else { return }
         // Update global proxy port if changed (only relevant for localProxy mode)
         if proxyMode == "localProxy" {
             if let newClaudePort = Int(claudeProxyPort), newClaudePort > 1024 && newClaudePort < 65535, newClaudePort != manager.proxyPort {
@@ -4745,7 +4979,7 @@ struct ProfileEditor: View {
 
         // New profiles swap the editor for the created profile, so only an
         // in-place update needs the snapshot refresh and success feedback.
-        guard !isNew else { return }
+        guard !isNew, manager.profileWarning == nil else { return }
         savedDraft = updated
         flashSavedFeedback()
     }

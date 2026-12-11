@@ -8,6 +8,7 @@ import socketserver
 import tempfile
 import threading
 import unittest
+from contextlib import closing
 from unittest.mock import patch
 
 
@@ -149,6 +150,100 @@ class ProxyServerTests(unittest.TestCase):
                     })
                 finally:
                     connection.close()
+
+    def test_sensenova_thinking_on_messages(self):
+        host = "token.sensenova.cn"
+        path = "/v1/messages?beta=true"
+        cases = [
+            (host, path, {"type": "adaptive"}, {"type": "enabled"}),
+            (host, path, {"type": "between_tools"}, {"type": "enabled"}),
+            (host, path, {"type": "disabled"}, {"type": "disabled"}),
+            (host, path, {"type": "enabled", "budget_tokens": 2048},
+                         {"type": "enabled", "budget_tokens": 2048}),
+            (host, path, None, None),
+            (host, "/v1/responses", {"type": "adaptive"}, {"type": "adaptive"}),
+            ("other.example", path, {"type": "adaptive"}, {"type": "adaptive"}),
+        ]
+        for target, route, thinking, expected in cases:
+            with self.subTest(target=target, route=route, thinking=thinking):
+                PROXY.ProxyHandler.config["target_url"] = f"https://{target}"
+                body = {"model": "claude-mapped-a", "max_tokens": 4096}
+                if thinking is not None:
+                    body["thinking"] = thinking
+                local = http.client.HTTPConnection(*self.proxy.server_address)
+                upstream = http.client.HTTPConnection(*self.upstream.server_address)
+                try:
+                    with patch.object(http.client, "HTTPSConnection", return_value=upstream):
+                        local.request("POST", route, json.dumps(body))
+                        response = local.getresponse()
+                        response.read()
+                    self.assertEqual(response.status, 200)
+                    body["model"] = "upstream-model-a"
+                    if expected is not None:
+                        body["thinking"] = expected
+                    self.assertEqual(RecordingUpstream.request_body, body)
+                finally:
+                    local.close()
+
+    def test_defaults_to_mapping_explicit_effort_for_sensenova_models(self):
+        model = "sensenova-6.9-flash"
+        messages = "/v1/messages"
+        formatted = {"format": {"type": "json_schema", "schema": {"type": "object"}}}
+        cases = [
+            (model, messages, {"output_config": {"effort": level}}, {"reasoning_effort": level})
+            for level in ("none", "minimal", "low", "medium", "high", "xhigh", "max")
+        ] + [
+            (model, messages, {}, {}),
+            (model, messages, {"output_config": formatted}, {"output_config": formatted}),
+            (model, messages, {"output_config": {**formatted, "effort": "low"}},
+             {"output_config": formatted, "reasoning_effort": "low"}),
+            (model, messages, {"output_config": {"effort": "low"}, "reasoning_effort": "max"},
+             {"reasoning_effort": "max"}),
+            (model, messages, {"output_config": {"effort": "unknown"}},
+             {"output_config": {"effort": "unknown"}}),
+            ("sensenova/" + model, messages, {"output_config": {"effort": "high"}},
+             {"reasoning_effort": "high"}),
+            ("glm-5.3", messages, {"output_config": {"effort": "low"}},
+             {"output_config": {"effort": "low"}}),
+            (model, "/v1/responses", {"output_config": {"effort": "low"}},
+             {"output_config": {"effort": "low"}}),
+        ]
+        for target_model, route, fields, expected in cases:
+            with self.subTest(model=target_model, route=route, fields=fields):
+                PROXY.ProxyHandler.config["model_mappings"]["claude-mapped-a"] = target_model
+                with closing(http.client.HTTPConnection(*self.proxy.server_address)) as local:
+                    local.request("POST", route, json.dumps({"model": "claude-mapped-a", **fields}))
+                    response = local.getresponse()
+                    response.read()
+                    self.assertEqual(response.status, 200)
+                self.assertEqual(RecordingUpstream.request_body, {"model": target_model, **expected})
+
+    def test_reasoning_effort_compatibility_can_be_overridden_per_route(self):
+        alias = "claude-mapped-a"
+        config = PROXY.ProxyHandler.config
+        config["model_mappings"].update({
+            alias: "other-model",
+            "claude-mapped-b": "sensenova-6.9-flash",
+        })
+        config["reasoning_effort_overrides"] = {alias: True, "claude-mapped-b": False}
+        config["fallback_reasoning_effort"] = True
+        original = {"output_config": {"effort": "low"}}
+        mapped = {"reasoning_effort": "low"}
+        cases = [
+            (alias, original, mapped),
+            (alias, {}, {}),
+            ("claude-mapped-b", original, original),
+            ("unlisted-model", original, mapped),
+        ]
+        for requested, fields, expected in cases:
+            with self.subTest(model=requested, fields=fields):
+                with closing(http.client.HTTPConnection(*self.proxy.server_address)) as local:
+                    local.request("POST", "/v1/messages", json.dumps({"model": requested, **fields}))
+                    response = local.getresponse()
+                    response.read()
+                    self.assertEqual(response.status, 200)
+                target = config["model_mappings"].get(requested, config["model_name"])
+                self.assertEqual(RecordingUpstream.request_body, {"model": target, **expected})
 
     def test_unknown_model_uses_fallback_mapping(self):
         connection = http.client.HTTPConnection("127.0.0.1", self.proxy.server_address[1])
