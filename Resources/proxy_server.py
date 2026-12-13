@@ -28,7 +28,6 @@ import sys
 import json
 import http.client
 import urllib.parse
-import socketserver
 import http.server
 import os
 from typing import Optional
@@ -90,6 +89,7 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
     """HTTP request handler that forwards requests to upstream API."""
 
     config: dict = {}
+    timeout = 120  # Bound idle client reads and stalled writes per connection.
 
     def log_message(self, format: str, *args) -> None:
         """Suppress default logging."""
@@ -260,6 +260,7 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
         headers['Content-Length'] = str(len(body))
         headers['Host'] = host
 
+        response_started = False
         try:
             # Forward request
             conn.request(method, path, body=body, headers=headers)
@@ -274,6 +275,7 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
                     return
 
             # Send response
+            response_started = True
             self.send_response(resp.status)
             for k, v in resp.getheaders():
                 kl = k.lower()
@@ -301,7 +303,12 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
                     self.wfile.flush()
 
         except Exception as e:
-            self.send_error(502, str(e))
+            # Once streaming starts, a second HTTP response would corrupt the SSE body.
+            if not response_started:
+                try:
+                    self.send_error(502, str(e))
+                except OSError:
+                    pass  # The client already disconnected.
         finally:
             conn.close()
 
@@ -324,6 +331,11 @@ class ProxyHandler(http.server.BaseHTTPRequestHandler):
         self._forward('OPTIONS')
 
 
+class ProxyServer(http.server.ThreadingHTTPServer):
+    # Long-lived SSE responses must not serialize other chats or gateway checks.
+    request_queue_size = 64
+
+
 def main():
     if len(sys.argv) != 2:
         print(f"Usage: {sys.argv[0]} <config_file>", file=sys.stderr)
@@ -333,7 +345,7 @@ def main():
     ProxyHandler.config = config
 
     port = config['port']
-    with socketserver.TCPServer(("127.0.0.1", port), ProxyHandler) as httpd:
+    with ProxyServer(("127.0.0.1", port), ProxyHandler) as httpd:
         httpd.serve_forever()
 
 

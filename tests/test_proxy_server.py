@@ -4,11 +4,10 @@ import importlib.util
 import json
 import os
 import pathlib
-import socketserver
 import tempfile
 import threading
 import unittest
-from contextlib import closing
+from contextlib import ExitStack, closing
 from unittest.mock import patch
 
 
@@ -42,14 +41,10 @@ class RecordingUpstream(http.server.BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
-class ReusableTCPServer(socketserver.TCPServer):
-    allow_reuse_address = True
-
-
 class ProxyServerTests(unittest.TestCase):
     def setUp(self):
-        self.upstream = ReusableTCPServer(("127.0.0.1", 0), RecordingUpstream)
-        self.upstream_thread = threading.Thread(target=self.upstream.serve_forever, daemon=True)
+        self.upstream = http.server.ThreadingHTTPServer(("127.0.0.1", 0), RecordingUpstream)
+        self.upstream_thread = threading.Thread(target=self.upstream.serve_forever, args=(0.02,), daemon=True)
         self.upstream_thread.start()
 
         upstream_port = self.upstream.server_address[1]
@@ -65,8 +60,8 @@ class ProxyServerTests(unittest.TestCase):
             },
             "one_million_models": ["claude-mapped-a"],
         }
-        self.proxy = ReusableTCPServer(("127.0.0.1", 0), PROXY.ProxyHandler)
-        self.proxy_thread = threading.Thread(target=self.proxy.serve_forever, daemon=True)
+        self.proxy = PROXY.ProxyServer(("127.0.0.1", 0), PROXY.ProxyHandler)
+        self.proxy_thread = threading.Thread(target=self.proxy.serve_forever, args=(0.02,), daemon=True)
         self.proxy_thread.start()
 
     def tearDown(self):
@@ -74,6 +69,61 @@ class ProxyServerTests(unittest.TestCase):
         self.proxy.server_close()
         self.upstream.shutdown()
         self.upstream.server_close()
+
+    def test_five_open_streams_do_not_block_models_or_another_chat(self):
+        release = threading.Event()
+
+        def stream(handler):
+            handler.rfile.read(int(handler.headers["Content-Length"]))
+            handler.send_response(200)
+            handler.send_header("Content-Type", "text/event-stream")
+            handler.end_headers()
+            handler.wfile.write(b"data: start\n\n")
+            if release.wait(10):
+                handler.wfile.write(b"data: end\n\n")
+
+        with patch.object(RecordingUpstream, "do_POST", stream), ExitStack() as stack:
+            def connect():
+                conn = http.client.HTTPConnection(*self.proxy.server_address, timeout=2)
+                return stack.enter_context(closing(conn))
+
+            def start_chat():
+                conn = connect()
+                conn.request("POST", "/v1/messages", '{"model":"claude-mapped-a","stream":true}')
+                response = stack.enter_context(closing(conn.getresponse()))
+                self.assertEqual(response.status, 200)
+                self.assertEqual(response.readline(), b"data: start\n")
+                return response
+
+            try:
+                chats = [start_chat() for _ in range(5)]
+                probe = connect()
+                probe.request("GET", "/v1/models")
+                with probe.getresponse() as response:
+                    self.assertEqual(response.status, 200)
+                    self.assertTrue(json.load(response)["data"])
+                chats.append(start_chat())
+            finally:
+                release.set()
+            for chat in chats:
+                self.assertEqual(chat.read(), b"\ndata: end\n\n")
+
+    def test_interrupted_stream_does_not_append_a_second_http_response(self):
+        def interrupted(handler):
+            handler.rfile.read(int(handler.headers["Content-Length"]))
+            handler.send_response(200)
+            handler.send_header("Content-Type", "text/event-stream")
+            handler.send_header("Transfer-Encoding", "chunked")
+            handler.end_headers()
+            # Close before the terminating zero-length chunk.
+            handler.wfile.write(b"d\r\ndata: start\n\n\r\n")
+
+        with patch.object(RecordingUpstream, "do_POST", interrupted):
+            with closing(http.client.HTTPConnection(*self.proxy.server_address, timeout=2)) as conn:
+                conn.request("POST", "/v1/messages", "{}")
+                with conn.getresponse() as response:
+                    self.assertEqual(response.status, 200)
+                    self.assertEqual(response.read(), b"data: start\n\n")
 
     def test_forwards_responses_api_with_model_mapping_and_upstream_auth(self):
         connection = http.client.HTTPConnection("127.0.0.1", self.proxy.server_address[1])

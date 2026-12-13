@@ -2015,8 +2015,9 @@ class ClaudexDualManager: ObservableObject {
             proxyApiKey.isEmpty ? [:] : [proxyAPIKeyEnvironment: proxyApiKey],
             uniquingKeysWith: { _, new in new }
         )
-        task.standardOutput = Pipe()
-        task.standardError = Pipe()
+        // Unread pipes can fill up and block proxy workers after repeated disconnects.
+        task.standardOutput = FileHandle.nullDevice
+        task.standardError = FileHandle.nullDevice
 
         do {
             try task.run()
@@ -2126,8 +2127,9 @@ class ClaudexDualManager: ObservableObject {
             proxyApiKey.isEmpty ? [:] : [proxyAPIKeyEnvironment: proxyApiKey],
             uniquingKeysWith: { _, new in new }
         )
-        task.standardOutput = Pipe()
-        task.standardError = Pipe()
+        // Unread pipes can fill up and block proxy workers after repeated disconnects.
+        task.standardOutput = FileHandle.nullDevice
+        task.standardError = FileHandle.nullDevice
         do {
             try task.run()
             codexProxyProcess = task
